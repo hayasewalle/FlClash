@@ -34,6 +34,20 @@ index 0000000..3cf663d
 +# for i686-pc-windows-msvc, so only the runtime library needs pinning, as on x64.
 +set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
 +set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+diff --git a/crates/mitm/Cargo.toml b/crates/mitm/Cargo.toml
+index babb0fd..a5eea8c 100644
+--- a/crates/mitm/Cargo.toml
++++ b/crates/mitm/Cargo.toml
+@@ -60,7 +60,8 @@ thiserror = { workspace = true }
+ tracing = { workspace = true }
+ rquickjs = { workspace = true, optional = true }
+ 
+-[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
++# rquickjs-sys ships no pre-generated bindings for i686-pc-windows-msvc.
++[target.'cfg(any(target_os = "android", target_env = "ohos", target_arch = "x86"))'.dependencies]
+ rquickjs = { workspace = true, optional = true, features = ["bindgen"] }
+ 
+ [dev-dependencies]
 diff --git a/crates/tsnet/build_plan.rs b/crates/tsnet/build_plan.rs
 index 00381ad..94a6cd0 100644
 --- a/crates/tsnet/build_plan.rs
