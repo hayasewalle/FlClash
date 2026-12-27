@@ -1,0 +1,233 @@
+name: windows-x86
+
+# 32-bit Windows (i686) build: native Win32 shell + Concord core + helper.
+# Flutter has no ia32 desktop target, so the official GUI cannot be built
+# for 32-bit Windows; see README_X86.md. The CPU ceiling is SSE2
+# (target-cpu=pentium4) so every Xeon E5, including v1 without AVX2, runs it.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: '1.27.3'
+  LLVM_MINGW_VERSION: '20261104'
+  RUST_TOOLCHAIN: '1.100.0'
+  TARGET: i686-pc-windows-msvc
+  # Official wintun 0.14.1 ZIP, hash as published on https://www.wintun.net/
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+  # Same pinned CA bundle the upstream build fetches (see build.yaml).
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
+  # SSE2 ceiling for every Rust crate built for the target. The target-scoped
+  # variable keeps host build scripts and proc macros out of it.
+  CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=pentium4
+  CFLAGS_i686_pc_windows_msvc: /arch:SSE2
+  CXXFLAGS_i686_pc_windows_msvc: /arch:SSE2
+  GO386: sse2
+
+jobs:
+  windows-x86:
+    name: Windows x86 (32-bit)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Enable git long paths
+        run: git config --global core.longpaths true
+
+      - name: Apply the Concord i686 patch
+        shell: bash
+        run: |
+          git -C concord apply --check ../patches/concord-i686.patch
+          git -C concord apply ../patches/concord-i686.patch
+          git -C concord status --short
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      # The x86 wintun.dll is compiled into the core (see the patch); the
+      # binary itself is not committed, it comes from the official signed ZIP.
+      - name: Fetch wintun x86
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne $env:WINTUN_SHA256) { throw "wintun zip sha256 $hash != $env:WINTUN_SHA256" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\wintun" -Force
+          New-Item -ItemType Directory -Force concord/assets/wintun/x86 | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\x86\wintun.dll" concord/assets/wintun/x86/wintun.dll
+          Get-Item concord/assets/wintun/x86/wintun.dll | Select-Object Name, Length
+
+      # BoringSSL's x86 assembly needs NASM; bindgen needs libclang.
+      - name: Install NASM
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
+
+      # cgo for GOARCH=386 needs an i686 MinGW compiler; llvm-mingw's x86_64
+      # bundle carries the i686 wrappers. The asset digest is read from the
+      # GitHub release API and checked, not hard-coded from memory.
+      - name: Setup llvm-mingw (i686 cgo compiler)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-x86_64"
+          $zip = "$env:RUNNER_TEMP\$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          Write-Host "$name.zip sha256: $hash"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/$env:LLVM_MINGW_VERSION" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -eq "$name.zip" }
+          if ($asset -and $asset.digest) {
+            $expected = $asset.digest -replace '^sha256:', ''
+            if ($hash -ne $expected) { throw "$name.zip sha256 $hash != release digest $expected" }
+            Write-Host "release digest verified"
+          } else {
+            Write-Warning "release asset digest unavailable; sha256 printed above only"
+          }
+          tar -xf $zip -C $env:RUNNER_TEMP
+          # GITHUB_PATH prepends each line: LLVM stays ahead for libclang,
+          # llvm-mingw only has to provide i686-w64-mingw32-clang.
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\$name\bin"
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\LLVM\bin'
+          & "$env:RUNNER_TEMP\$name\bin\i686-w64-mingw32-clang.exe" --version
+
+      - name: Setup Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup target add --toolchain $env:RUST_TOOLCHAIN $env:TARGET
+          rustc +$env:RUST_TOOLCHAIN --version
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86
+          workspaces: |
+            concord
+            services/helper
+            windows-x86
+
+      # CONCORD_TSNET_REQUIRED / CONCORD_DIST_RELEASE stay unset on purpose:
+      # if the Go 386 Tailscale library cannot build, the core warns and
+      # ships without Tailscale instead of failing the whole package.
+      - name: Build Concord core (i686)
+        working-directory: concord
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        run: cargo build --release --locked -p concord-desktop --target ${{ env.TARGET }}
+
+      - name: Build helper (i686)
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        run: cargo build --release --locked --manifest-path services/helper/Cargo.toml --target ${{ env.TARGET }} --features windows-service
+
+      - name: Build FlClash32 shell (i686)
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        run: cargo build --release --manifest-path windows-x86/Cargo.toml --target ${{ env.TARGET }}
+
+      - name: Assemble dist
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            (Select-String -Path pubspec.yaml -Pattern '^version: ([0-9]+\.[0-9]+\.[0-9]+)').Matches[0].Groups[1].Value
+          }
+          $out = "dist/FlClash32"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "windows-x86/target/$env:TARGET/release/FlClash32.exe" $out
+          Copy-Item "concord/target/$env:TARGET/release/concord.exe" $out
+          Copy-Item "services/helper/target/$env:TARGET/release/helper.exe" $out
+          $tsnet = Get-ChildItem "concord/target/$env:TARGET/release/build" -Recurse -Filter concord_tsnet.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($tsnet) {
+            Copy-Item $tsnet.FullName $out
+            Write-Host "concord_tsnet.dll included (Tailscale built for 386)"
+          } else {
+            Write-Warning "concord_tsnet.dll not produced; package ships without Tailscale"
+          }
+          Copy-Item concord/assets/ca-certificates.crt $out
+          Copy-Item concord/assets/wintun/LICENSE.txt "$out/wintun-LICENSE.txt"
+          Copy-Item README_X86.md "$out/README.md"
+          Copy-Item LICENSE "$out/LICENSE"
+          # A clean 32-bit Windows may have no VC++ x86 runtime; ship the CRT
+          # DLLs the MSVC binaries import, from the runner's VS redist.
+          $crt = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x86\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($crt) {
+            foreach ($dll in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll') {
+              $path = Join-Path $crt.FullName $dll
+              if (Test-Path $path) { Copy-Item $path $out; Write-Host "CRT $dll included" }
+            }
+          } else {
+            Write-Warning "x86 VC++ redist not found on runner; target machine needs the VC++ x86 runtime"
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-ChildItem $out | Select-Object Name, Length
+
+      # Every shipped exe/dll must be PE32 i386 (Machine 0x14c, magic 0x10b):
+      # a stray x64 binary would not even start on the target machines.
+      - name: Verify PE32 i386
+        shell: pwsh
+        run: |
+          $bad = @()
+          foreach ($file in Get-ChildItem dist/FlClash32 -Include *.exe, *.dll -Recurse) {
+            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+            $magic = [BitConverter]::ToUInt16($bytes, $pe + 24)
+            Write-Host ("{0}: machine=0x{1:x4} magic=0x{2:x4}" -f $file.Name, $machine, $magic)
+            if ($machine -ne 0x14c -or $magic -ne 0x10b) { $bad += $file.Name }
+          }
+          if ($bad.Count -gt 0) { throw "not PE32 i386: $($bad -join ', ')" }
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          $zip = "dist/FlClash-$env:VERSION-windows-x86-portable.zip"
+          Compress-Archive -Path dist/FlClash32 -DestinationPath $zip -Force
+          Get-Item $zip | Select-Object Name, Length
+          (Get-FileHash -Algorithm SHA256 $zip).Hash
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-windows-x86
+          path: dist/*.zip
+          overwrite: true
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          fail_on_unmatched_files: true
