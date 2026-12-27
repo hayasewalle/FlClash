@@ -33,7 +33,7 @@ mod app {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow, DEFAULT_GUI_FONT};
     use windows_sys::Win32::Networking::WinInet::{
         InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
         InternetSetOptionW, INTERNET_FLAG_RELOAD, INTERNET_OPEN_TYPE_PRECONFIG,
@@ -49,7 +49,7 @@ mod app {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
         RegisterClassW, SendMessageW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage,
-        UpdateWindow, IDC_ARROW, MSG, WNDCLASSW,
+        IDC_ARROW, MSG, WNDCLASSW,
     };
 
     const MIXED_PORT: u16 = 7890;
