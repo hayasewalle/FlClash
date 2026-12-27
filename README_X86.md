@@ -17,15 +17,15 @@ Xeon E5 v1/v2 没有 AVX2（v3 起才有），所以全部二进制按 **i686 + 
 
 ## 功能（最小可用集）
 
-- 订阅链接导入（WinINET 下载，支持 https；返回 base64 时自动解码，返回 yaml 原样保存）
+- 订阅链接导入（WinINET 下载，支持 HTTPS；自动解码封装为 base64 的 YAML，普通 UTF-8 YAML 原样保存）
 - 本地 `config.yaml` 文件导入
 - 启动/停止核心（启动前先跑 `concord -t` 校验配置，校验不过把核心的报错弹出来）
-- 系统代理开关（写 HKCU Internet Settings，关/退出/核心异常退出时恢复原值）
-- 模式切换：规则 / 全局 / 直连（核心 REST API `PUT /configs`）
+- 系统代理开关（写 HKCU Internet Settings，关闭代理、退出、注销或核心异常退出时恢复原值）
+- 模式切换：规则 / 全局 / 直连（核心 REST API `PATCH /configs`）
 - 状态与核心日志尾部显示
 - 记住上次的订阅链接与配置，下次打开自动恢复
 
-运行时配置是外壳在 `%APPDATA%\FlClash32\config.yaml` 生成的副本，不动你的原文件。副本里顶层 `mixed-port` 固定 7890、`external-controller` 固定 `127.0.0.1:9090`、`allow-lan` 固定 `false`，顶层 `secret` 会被去掉（控制器只绑回环，这样模式切换才能连上）。注意这是逐行文本处理，顶层 flow-style 映射（`{mixed-port: 7890}` 这种）和 YAML 锚点不理解。
+运行时配置是外壳在 `%APPDATA%\FlClash32\config.yaml` 生成的副本，不动你的原文件。副本里顶层 `mixed-port` 固定 7890、`external-controller` 固定 `127.0.0.1:9090`、`allow-lan` 固定 `false`，顶层 `secret` 会被去掉（控制器只绑回环，这样模式切换才能连上）。仅支持单文档 YAML 块映射；顶层流式映射、合并键和复杂键须先展开；不要引用被改写字段中定义的锚点。
 
 ## 与官方版的差异 / 局限
 
@@ -33,7 +33,7 @@ Xeon E5 v1/v2 没有 AVX2（v3 起才有），所以全部二进制按 **i686 + 
 - **没有 TUN 开关**：核心里编进了官方 x86 版 `wintun.dll`（0.14.1，CI 从 wintun.net 下载并校验 SHA-256 后嵌入），但外壳没有接 TUN 开关、也没有走 helper 提权流程；自己在配置里写 `tun:` 并以管理员身份运行核心理论上能开，**未验证**
 - Tailscale（`concord_tsnet.dll`）：CI 会尝试用 Go `GOARCH=386` + i686 MinGW 真构建；若 Go 386 构建失败，核心按上游设计只警告、照常打包，只是没有 Tailscale 功能（构建日志里会有 warning，zip 里没有这个 dll）
 - 关闭窗口时若核心在跑，会弹窗确认，确认后停核心、恢复系统代理再退出（没有托盘最小化）
-- 包内带了 VC++ x86 运行库 DLL（vcruntime140/msvcp140 等，取自 CI 机器的 VS redist），干净的 32 位系统不用另外装运行库
+- CI 找到 VS redist 时会打包其中的 VC++ x86 运行库 DLL；否则目标系统需安装 VC++ x86 运行库
 
 ## 下载 / 构建
 

@@ -22,32 +22,42 @@ fn main() {
 #[cfg(windows)]
 mod app {
     use std::cell::RefCell;
-    use std::ffi::c_void;
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::ffi::{c_void, OsString};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::ptr::{null, null_mut};
-    use std::sync::Mutex;
-    use std::time::Duration;
+    use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow, DEFAULT_GUI_FONT};
     use windows_sys::Win32::Networking::WinInet::{
-        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
-        InternetSetOptionW, INTERNET_FLAG_RELOAD, INTERNET_OPEN_TYPE_PRECONFIG,
-        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
+        HttpOpenRequestW, HttpQueryInfoW, HttpSendRequestW, InternetCloseHandle, InternetConnectW,
+        InternetOpenUrlW, InternetOpenW, InternetReadFile, InternetSetOptionW,
+        HTTP_QUERY_FLAG_NUMBER, HTTP_QUERY_STATUS_CODE, INTERNET_FLAG_NO_AUTH,
+        INTERNET_FLAG_NO_AUTO_REDIRECT, INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_NO_COOKIES,
+        INTERNET_FLAG_NO_UI, INTERNET_FLAG_RELOAD, INTERNET_OPEN_TYPE_DIRECT,
+        INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT, INTERNET_OPTION_HTTP_DECODING,
+        INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SEND_TIMEOUT,
+        INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_SERVICE_HTTP,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
     };
-    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
+        GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
         RegisterClassW, SendMessageW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage,
         IDC_ARROW, MSG, WNDCLASSW,
     };
@@ -77,8 +87,6 @@ mod app {
     const WM_SETFONT: u32 = 0x0030;
     const WM_COMMAND: u32 = 0x0111;
     const WM_TIMER: u32 = 0x0113;
-    const WM_APP: u32 = 0x8000;
-    const WM_IMPORT_DONE: u32 = WM_APP + 1;
     const BM_GETCHECK: u32 = 0x00F0;
     const BM_SETCHECK: u32 = 0x00F1;
     const CB_ADDSTRING: u32 = 0x0143;
@@ -109,6 +117,9 @@ mod app {
 
     const MODES: [&str; 3] = ["rule", "global", "direct"];
     const MODE_LABELS: [&str; 3] = ["规则", "全局", "直连"];
+    const PROXY_NAMES: [&str; 3] = ["ProxyEnable", "ProxyServer", "ProxyOverride"];
+    type ProxySnapshot = [Option<(u32, Vec<u8>)>; 3];
+    type ControllerJob = (Option<usize>, Receiver<Result<usize, String>>);
 
     struct App {
         window: usize,
@@ -120,9 +131,14 @@ mod app {
         profile_label: usize,
         log: usize,
         core: Option<Child>,
+        checking: bool,
+        import: Option<Receiver<Result<Vec<u8>, String>>>,
+        controller: Option<ControllerJob>,
+        requested_mode: Option<usize>,
+        current_mode: Option<usize>,
         profile: Option<PathBuf>,
         proxy_on: bool,
-        saved_proxy: Option<(Option<u32>, Option<String>)>,
+        saved_proxy: Option<ProxySnapshot>,
         last_log: String,
         last_status: String,
     }
@@ -130,7 +146,6 @@ mod app {
     thread_local! {
         static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     }
-    static IMPORT_RESULT: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -141,7 +156,7 @@ mod app {
     }
 
     fn base_dir() -> PathBuf {
-        match std::env::var_os("APPDATA") {
+        match std::env::var_os("APPDATA").filter(|path| Path::new(path).is_absolute()) {
             Some(appdata) => PathBuf::from(appdata).join("FlClash32"),
             None => exe_dir().join("FlClash32-data"),
         }
@@ -171,8 +186,22 @@ mod app {
     }
 
     pub fn run() {
-        let _ = std::fs::create_dir_all(base_dir().join("profiles"));
-        let _ = std::fs::create_dir_all(core_home());
+        let dir = base_dir();
+        let lock = std::fs::create_dir_all(dir.join("profiles")).and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(dir.join("instance.lock"))
+        });
+        let _lock = match lock {
+            Ok(lock) => lock,
+            Err(why) => {
+                message_box(0, &format!("无法打开数据目录（可能已有实例运行）：{why}"), MB_OK | MB_ICONERROR);
+                return;
+            }
+        };
         unsafe {
             let instance = GetModuleHandleW(null());
             let class = wide("FlClash32Window");
@@ -206,12 +235,17 @@ mod app {
             build_controls(window, instance);
             ShowWindow(window, SW_SHOW);
             UpdateWindow(window);
-            SetTimer(window, TIMER_ID, 1000, None);
+            if SetTimer(window, TIMER_ID, 1000, None) == 0 {
+                DestroyWindow(window);
+                message_box(0, "无法创建核心状态监视定时器。", MB_OK | MB_ICONERROR);
+                return;
+            }
             let mut message: MSG = std::mem::zeroed();
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            let _ = cleanup();
         }
     }
 
@@ -245,7 +279,9 @@ mod app {
             null(),
         );
         let font = GetStockObject(DEFAULT_GUI_FONT);
-        SendMessageW(handle, WM_SETFONT, font as WPARAM, 1);
+        if !handle.is_null() {
+            SendMessageW(handle, WM_SETFONT, font as WPARAM, 1);
+        }
         handle as usize
     }
 
@@ -310,6 +346,11 @@ mod app {
             profile_label,
             log,
             core: None,
+            checking: false,
+            import: None,
+            controller: None,
+            requested_mode: None,
+            current_mode: None,
             profile: None,
             proxy_on: false,
             saved_proxy: None,
@@ -361,7 +402,8 @@ mod app {
     }
 
     fn get_text(handle: usize) -> String {
-        let mut buffer = vec![0u16; 8192];
+        let capacity = unsafe { GetWindowTextLengthW(hwnd(handle)) }.saturating_add(1);
+        let mut buffer = vec![0u16; capacity as usize];
         let len = unsafe {
             GetWindowTextW(hwnd(handle), buffer.as_mut_ptr(), buffer.len() as i32)
         };
@@ -391,11 +433,8 @@ mod app {
                 0
             }
             WM_TIMER => {
-                refresh(false);
-                0
-            }
-            WM_IMPORT_DONE => {
                 on_import_done();
+                refresh(false);
                 0
             }
             WM_CLOSE => {
@@ -413,18 +452,22 @@ mod app {
                 {
                     return 0;
                 }
-                DestroyWindow(window);
+                if let Err(why) = cleanup() {
+                    message_box(window as usize, &why, MB_OK | MB_ICONERROR);
+                } else {
+                    DestroyWindow(window);
+                }
                 0
             }
             WM_ENDSESSION => {
                 if wparam != 0 {
-                    cleanup();
+                    let _ = cleanup();
                 }
                 0
             }
             WM_DESTROY => {
                 KillTimer(window, TIMER_ID);
-                cleanup();
+                let _ = cleanup();
                 PostQuitMessage(0);
                 0
             }
@@ -443,16 +486,16 @@ mod app {
         }
     }
 
-    fn cleanup() {
+    fn cleanup() -> Result<(), String> {
         APP.with(|slot| {
             if let Some(app) = slot.borrow_mut().as_mut() {
-                if app.proxy_on {
-                    restore_proxy(app);
-                }
-                stop_core(app);
+                let restored = restore_proxy(app);
+                let stopped = stop_core(app);
                 save_state(app);
+                restored.and(stopped)?;
             }
-        });
+            Ok(())
+        })
     }
 
     fn import_subscription() {
@@ -465,120 +508,164 @@ mod app {
             message_box(window, "先填订阅链接。", MB_OK | MB_ICONINFORMATION);
             return;
         }
-        set_status("正在下载订阅…");
-        std::thread::spawn(move || {
-            let result = download(&url).and_then(|bytes| store_subscription(&bytes));
-            *IMPORT_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-            unsafe { PostMessageW(hwnd(window), WM_IMPORT_DONE, 0, 0) };
-        });
+        if APP.with(|slot| slot.borrow().as_ref().is_some_and(|app| app.import.is_some())) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(download(&url).and_then(subscription_content));
+        }) {
+            Ok(_) => APP.with(|slot| slot.borrow_mut().as_mut().expect("app").import = Some(rx)),
+            Err(why) => {
+                message_box(window, &format!("无法启动订阅下载：{why}"), MB_OK | MB_ICONERROR);
+            }
+        }
     }
 
     fn on_import_done() {
-        let result = IMPORT_RESULT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        match result {
-            Some(Ok(path)) => adopt_profile(path, "订阅已导入。点“启动核心”。"),
-            Some(Err(why)) => {
-                let window = APP.with(|slot| slot.borrow().as_ref().map_or(0, |app| app.window));
-                message_box(window, &format!("订阅导入失败：{why}"), MB_OK | MB_ICONERROR);
-                refresh(true);
+        let result = APP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let app = slot.as_mut()?;
+            let result = match app.import.as_ref()?.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Err("下载已中断".into()),
+            };
+            app.import = None;
+            Some((app.window, result))
+        });
+        if let Some((window, result)) = result {
+            match result.and_then(|bytes| store_subscription(&bytes)) {
+                Ok(path) => adopt_profile(path),
+                Err(why) => {
+                    message_box(window, &format!("订阅导入失败：{why}"), MB_OK | MB_ICONERROR);
+                }
             }
-            None => {}
         }
     }
 
-    /// WinINET does HTTPS with the system store; no TLS stack ships in the shell.
-    fn download(url: &str) -> Result<Vec<u8>, String> {
-        unsafe {
-            let agent = wide("FlClash32/0.9.7");
-            let session = InternetOpenW(
-                agent.as_ptr(),
-                INTERNET_OPEN_TYPE_PRECONFIG,
-                null(),
-                null(),
-                0,
-            );
-            if session.is_null() {
-                return Err("WinINET 初始化失败".into());
-            }
-            let url_wide = wide(url);
-            let request = InternetOpenUrlW(
-                session,
-                url_wide.as_ptr(),
-                null(),
-                0,
-                INTERNET_FLAG_RELOAD,
-                0,
-            );
-            if request.is_null() {
-                InternetCloseHandle(session);
-                return Err("打开订阅链接失败（检查链接与网络）".into());
-            }
-            let mut body = Vec::new();
-            let mut chunk = [0u8; 16384];
-            let mut failed = false;
-            loop {
-                let mut read = 0u32;
-                let ok = InternetReadFile(
-                    request,
-                    chunk.as_mut_ptr().cast::<c_void>(),
-                    chunk.len() as u32,
-                    &mut read,
-                );
-                if ok == 0 {
-                    failed = true;
-                    break;
-                }
-                if read == 0 {
-                    break;
-                }
-                body.extend_from_slice(&chunk[..read as usize]);
-                if body.len() > 64 * 1024 * 1024 {
-                    failed = true;
-                    break;
-                }
-            }
-            InternetCloseHandle(request);
-            InternetCloseHandle(session);
-            if failed {
-                Err("下载订阅时中断".into())
-            } else if body.is_empty() {
-                Err("订阅返回为空".into())
+    struct InternetHandle(*mut c_void);
+
+    impl InternetHandle {
+        fn new(handle: *mut c_void) -> Result<Self, String> {
+            if handle.is_null() {
+                Err(std::io::Error::last_os_error().to_string())
             } else {
-                Ok(body)
+                Ok(Self(handle))
             }
         }
+
+        fn option(&self, option: u32, value: u32) -> Result<(), String> {
+            let ok = unsafe { InternetSetOptionW(self.0, option, (&value as *const u32).cast(), 4) };
+            if ok == 0 { Err(std::io::Error::last_os_error().to_string()) } else { Ok(()) }
+        }
+
+        fn open(access: u32, timeout: u32) -> Result<Self, String> {
+            let agent = wide(concat!("FlClash32/", env!("CARGO_PKG_VERSION")));
+            let session = Self::new(unsafe { InternetOpenW(agent.as_ptr(), access, null(), null(), 0) })?;
+            for option in [INTERNET_OPTION_CONNECT_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT, INTERNET_OPTION_RECEIVE_TIMEOUT] {
+                session.option(option, timeout)?;
+            }
+            Ok(session)
+        }
+
+        fn status(&self) -> Result<u32, String> {
+            let mut status = 0u32;
+            let mut size = 4;
+            let ok = unsafe {
+                HttpQueryInfoW(self.0, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                    (&mut status as *mut u32).cast(), &mut size, null_mut())
+            };
+            if ok == 0 { Err(std::io::Error::last_os_error().to_string()) } else { Ok(status) }
+        }
+
+        fn read(&self, limit: usize, deadline: Instant) -> Result<Vec<u8>, String> {
+            let mut body = Vec::new();
+            let mut chunk = [0u8; 16384];
+            loop {
+                if Instant::now() >= deadline {
+                    return Err("读取响应超时".into());
+                }
+                let mut read = 0;
+                let ok = unsafe { InternetReadFile(self.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read) };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                if read == 0 {
+                    return Ok(body);
+                }
+                if read as usize > limit - body.len() {
+                    return Err("响应超过大小限制".into());
+                }
+                body.extend_from_slice(&chunk[..read as usize]);
+            }
+        }
+    }
+
+    impl Drop for InternetHandle {
+        fn drop(&mut self) {
+            unsafe { InternetCloseHandle(self.0) };
+        }
+    }
+
+    fn download(url: &str) -> Result<Vec<u8>, String> {
+        if !url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        }) {
+            return Err("订阅链接必须使用 HTTP 或 HTTPS".into());
+        }
+        let start = Instant::now();
+        let session = InternetHandle::open(INTERNET_OPEN_TYPE_PRECONFIG, 15_000)?;
+        session.option(INTERNET_OPTION_HTTP_DECODING, 1)?;
+        let url = wide(url);
+        let headers = wide("Accept-Encoding: gzip, deflate\r\n");
+        let request = InternetHandle::new(unsafe {
+            InternetOpenUrlW(session.0, url.as_ptr(), headers.as_ptr(), (headers.len() - 1) as u32,
+                INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0)
+        })?;
+        let status = request.status()?;
+        if status != 200 {
+            return Err(format!("订阅服务器返回 HTTP {status}"));
+        }
+        request.read(64 * 1024 * 1024, start + Duration::from_secs(60))
+    }
+
+    fn subscription_content(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        fn text(bytes: &[u8]) -> Result<&str, String> {
+            std::str::from_utf8(bytes)
+                .map(|text| text.trim_start_matches('\u{feff}').trim())
+                .map_err(|_| "订阅不是 UTF-8 文本（或服务器返回了不支持的压缩格式）".into())
+        }
+        fn check(text: &str) -> Result<(), String> {
+            if text.is_empty() || text.contains('\0') {
+                return Err("订阅为空或包含二进制数据".into());
+            }
+            if text.starts_with('<') {
+                return Err("订阅返回的是网页而不是配置".into());
+            }
+            Ok(())
+        }
+        let trimmed = text(&bytes)?;
+        check(trimmed)?;
+        if let Some(decoded) = base64_decode(trimmed) {
+            if let Ok(trimmed) = text(&decoded) {
+                if trimmed.starts_with('<') || trimmed.lines().any(|line| top_level_key(line.trim_start()).is_some()) {
+                    check(trimmed)?;
+                    return Ok(decoded);
+                }
+            }
+        }
+        Ok(bytes)
     }
 
     fn store_subscription(bytes: &[u8]) -> Result<PathBuf, String> {
-        let text = String::from_utf8_lossy(bytes).into_owned();
-        let trimmed = text.trim();
-        if trimmed.starts_with('<') {
-            return Err("订阅返回的是网页而不是配置".into());
-        }
-        let content = if looks_like_profile(trimmed) {
-            text
-        } else if let Some(decoded) = base64_decode(trimmed) {
-            let decoded = String::from_utf8_lossy(&decoded).into_owned();
-            if looks_like_profile(decoded.trim()) {
-                decoded
-            } else {
-                // Not recognisable either way: keep it verbatim and let the
-                // core's own check (`concord -t`) be the judge at start.
-                text
-            }
-        } else {
-            text
-        };
         let path = base_dir().join("profiles").join("subscription.yaml");
-        std::fs::write(&path, content).map_err(|e| e.to_string())?;
+        let temporary = base_dir().join("subscription.tmp");
+        if let Err(why) = std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, &path)) {
+            let _ = std::fs::remove_file(temporary);
+            return Err(why.to_string());
+        }
         Ok(path)
-    }
-
-    fn looks_like_profile(text: &str) -> bool {
-        text.contains("proxies:") || text.contains("proxy-groups:") || text.contains("proxy-providers:")
     }
 
     fn base64_decode(text: &str) -> Option<Vec<u8>> {
@@ -594,10 +681,17 @@ mod app {
         let mut out = Vec::new();
         let mut acc = 0u32;
         let mut bits = 0u32;
+        let mut padding = 0;
         for byte in text.bytes() {
-            if byte.is_ascii_whitespace() || byte == b'=' {
+            if byte.is_ascii_whitespace() {
                 continue;
             }
+            if byte == b'=' {
+                padding += 1;
+                if padding > 2 { return None; }
+                continue;
+            }
+            if padding != 0 { return None; }
             let value = table[byte as usize];
             if value == 255 {
                 return None;
@@ -609,7 +703,8 @@ mod app {
                 out.push((acc >> bits) as u8);
             }
         }
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty() && bits != 6 && acc & ((1 << bits) - 1) == 0
+            && (padding == 0 || padding * 2 == bits)).then_some(out)
     }
 
     fn import_file() {
@@ -629,107 +724,136 @@ mod app {
         // OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
         dialog.Flags = 0x0000_0800 | 0x0000_1000 | 0x0000_0008;
         if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+            let error = unsafe { CommDlgExtendedError() };
+            if error != 0 {
+                message_box(window, &format!("无法选择配置文件（错误 {error:#x}）。"), MB_OK | MB_ICONERROR);
+            }
             return;
         }
         let end = file.iter().position(|&unit| unit == 0).unwrap_or(file.len());
-        let source = PathBuf::from(String::from_utf16_lossy(&file[..end]));
-        let name = source
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "imported.yaml".into());
+        let source = PathBuf::from(OsString::from_wide(&file[..end]));
+        let Some(name) = source.file_name() else { return };
         let target = base_dir().join("profiles").join(name);
+        if std::fs::canonicalize(&source).is_ok_and(|path| std::fs::canonicalize(&target).is_ok_and(|target| path == target)) {
+            adopt_profile(target);
+            return;
+        }
         match std::fs::copy(&source, &target) {
-            Ok(_) => adopt_profile(target, "本地配置已导入。点“启动核心”。"),
+            Ok(_) => adopt_profile(target),
             Err(why) => {
                 message_box(window, &format!("导入失败：{why}"), MB_OK | MB_ICONERROR);
             }
         }
     }
 
-    fn adopt_profile(path: PathBuf, note: &str) {
+    fn adopt_profile(path: PathBuf) {
         APP.with(|slot| {
             if let Some(app) = slot.borrow_mut().as_mut() {
                 set_text(app.profile_label, &format!("配置：{}", path.display()));
                 app.profile = Some(path);
+                app.import = None;
                 save_state(app);
             }
         });
-        set_status(note);
         refresh(true);
     }
 
-    /// Writes the runtime copy the core actually runs: the user's file is
-    /// never touched. Top-level `mixed-port`, `external-controller` and
-    /// `allow-lan` are pinned to what this shell drives, and a top-level
-    /// `secret` is dropped (the controller stays on loopback only) so the
-    /// mode switch can talk to it. Plain line handling only: flow-style
-    /// top-level mappings and anchors are not understood.
     fn prepare_runtime(profile: &Path) -> Result<PathBuf, String> {
         let text = std::fs::read_to_string(profile).map_err(|e| e.to_string())?;
-        let mut seen = [false; 3];
-        let mut out = String::new();
-        for line in text.lines() {
-            let key = top_level_key(line);
-            match key {
-                Some("mixed-port") => {
-                    seen[0] = true;
-                    out.push_str(&format!("mixed-port: {MIXED_PORT}\n"));
-                }
-                Some("external-controller") => {
-                    seen[1] = true;
-                    out.push_str(&format!("external-controller: {CONTROLLER}\n"));
-                }
-                Some("allow-lan") => {
-                    seen[2] = true;
-                    out.push_str("allow-lan: false\n");
-                }
-                Some("secret") => {}
-                _ => {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-            }
-        }
-        let mut head = String::new();
-        if !seen[0] {
-            head.push_str(&format!("mixed-port: {MIXED_PORT}\n"));
-        }
-        if !seen[1] {
-            head.push_str(&format!("external-controller: {CONTROLLER}\n"));
-        }
-        if !seen[2] {
-            head.push_str("allow-lan: false\n");
-        }
         let path = runtime_config();
-        std::fs::write(&path, format!("{head}{out}")).map_err(|e| e.to_string())?;
+        std::fs::write(&path, rewrite_runtime(&text)?).map_err(|e| e.to_string())?;
         Ok(path)
     }
 
+    fn rewrite_runtime(text: &str) -> Result<String, String> {
+        let mut out = String::new();
+        let mut root = None;
+        let mut skipping = false;
+        let mut started = false;
+        let mut ended = false;
+        let unsupported = "配置须为单文档 YAML 块映射；不支持复杂顶层键或顶层合并键。";
+        let fixed = |indent: &str| {
+            let mut fields = format!(
+                "{indent}mixed-port: {MIXED_PORT}\n{indent}external-controller: {CONTROLLER}\n{indent}allow-lan: false\n"
+            );
+            fields
+        };
+        for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
+            if line.contains(['\r', '\u{feff}', '\u{85}', '\u{2028}', '\u{2029}']) {
+                return Err(unsupported.into());
+            }
+            let trimmed = line.trim_start_matches(' ');
+            let indent = line.len() - trimmed.len();
+            let token = line.split_ascii_whitespace().next().unwrap_or("");
+            let blank = trimmed.trim().is_empty() || trimmed.starts_with('#');
+            if !blank {
+                if ended { return Err(unsupported.into()); }
+                if indent == 0 && matches!(token, "---" | "...") {
+                    let marker = line[3..].trim_start();
+                    if (!marker.is_empty() && !marker.starts_with('#')) || (token == "---" && (started || root.is_some())) {
+                        return Err(unsupported.into());
+                    }
+                    if token == "..." && root.is_none() {
+                        out.push_str(&fixed(""));
+                        root = Some(0);
+                    }
+                    started = true;
+                    ended = token == "...";
+                    skipping = false;
+                } else {
+                    let first = root.is_none();
+                    let root_indent = *root.get_or_insert_with(|| {
+                        out.push_str(&fixed(&line[..indent]));
+                        indent
+                    });
+                    if indent < root_indent { return Err(unsupported.into()); }
+                    if indent == root_indent && (first || token != "-") {
+                        let key = top_level_key(trimmed).filter(|key| *key != "<<").ok_or(unsupported)?;
+                        skipping = matches!(key, "mixed-port" | "external-controller" | "allow-lan" | "secret");
+                    }
+                    started = true;
+                    if skipping { continue; }
+                }
+            } else if skipping && indent > root.unwrap_or(0) {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if root.is_none() { out.push_str(&fixed("")); }
+        Ok(out)
+    }
+
     fn top_level_key(line: &str) -> Option<&str> {
-        if line.starts_with([' ', '\t', '#', '-']) {
+        let delimiter = |rest: &str| {
+            rest.strip_prefix(':').is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t']))
+        };
+        if line.starts_with(['"', char::from(39)]) {
+            let quote = line.chars().next()?;
+            let (key, tail) = line[1..].split_once(quote)?;
+            if quote == '"' && key.contains('\\') { return None; }
+            return delimiter(tail.trim_start_matches([' ', '\t'])).then_some(key);
+        }
+        if line.starts_with(['[', '{', '?', ':', '!', '&', '*', '|', '>', '@', '`', '#', '%', '\t']) || line == "-" || line.starts_with("- ") {
             return None;
         }
-        let (key, _) = line.split_once(':')?;
-        let key = key.trim();
-        (!key.is_empty() && !key.contains(char::is_whitespace)).then_some(key)
+        let (i, _) = line.match_indices(':').find(|(i, _)| delimiter(&line[*i..]))?;
+        let key = line[..i].trim_end_matches([' ', '\t']);
+        (!key.is_empty() && !key.contains(" #")).then_some(key)
     }
 
     fn toggle_core() {
-        // The message box pumps messages, so it must not run under the borrow:
-        // the timer's refresh would borrow again and panic.
-        let mut complaint: Option<(usize, String)> = None;
-        APP.with(|slot| {
+        let complaint = APP.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(app) = slot.as_mut() else { return };
-            if app.core.is_some() {
-                stop_core(app);
-                if app.proxy_on {
-                    set_proxy_checkbox(app, false);
-                    restore_proxy(app);
-                }
-            } else if let Err(why) = start_core(app) {
-                complaint = Some((app.window, why));
-            }
+            let app = slot.as_mut()?;
+            let result = if app.core.is_some() {
+                let restored = restore_proxy(app);
+                let stopped = stop_core(app);
+                restored.and(stopped)
+            } else {
+                start_core(app)
+            };
+            result.err().map(|why| (app.window, why))
         });
         if let Some((window, why)) = complaint {
             message_box(window, &why, MB_OK | MB_ICONERROR);
@@ -738,56 +862,63 @@ mod app {
     }
 
     fn start_core(app: &mut App) -> Result<(), String> {
-        let profile = app
-            .profile
-            .clone()
-            .ok_or("先导入订阅或本地配置。")?;
+        let profile = app.profile.as_ref().ok_or("先导入订阅或本地配置。")?;
         let core = core_exe();
         if !core.is_file() {
             return Err(format!("同目录找不到核心：{}", core.display()));
         }
-        let config = prepare_runtime(&profile)?;
-        let home = core_home();
-        let _ = std::fs::create_dir_all(&home);
-        let check = Command::new(&core)
-            .arg("-t")
-            .arg("-c")
-            .arg(&config)
-            .arg("-d")
-            .arg(&home)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("核心校验无法运行：{e}"))?;
-        if !check.status.success() {
-            let detail = String::from_utf8_lossy(&check.stdout).into_owned()
-                + &String::from_utf8_lossy(&check.stderr);
-            return Err(format!("配置校验未通过：\n{}", detail.trim()));
-        }
+        prepare_runtime(profile)?;
+        std::fs::create_dir_all(core_home()).map_err(|e| e.to_string())?;
+        app.core = Some(spawn_core(true)?);
+        app.checking = true;
+        Ok(())
+    }
+
+    fn spawn_core(check: bool) -> Result<Child, String> {
         let log = std::fs::File::create(log_path()).map_err(|e| e.to_string())?;
         let log_err = log.try_clone().map_err(|e| e.to_string())?;
-        let child = Command::new(&core)
-            .arg("run")
+        let mut command = Command::new(core_exe());
+        command
+            .arg(if check { "-t" } else { "run" })
             .arg("-c")
-            .arg(&config)
-            .arg("-d")
-            .arg(&home)
+            .arg(runtime_config());
+        if !check {
+            command.arg("-d").arg(core_home());
+        }
+        command
             .current_dir(exe_dir())
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(log_err)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("核心启动失败：{e}"))?;
-        app.core = Some(child);
-        app.last_log.clear();
+            .map_err(|e| format!("核心{}无法运行：{e}", if check { "校验" } else { "" }))
+    }
+
+    fn stop_core(app: &mut App) -> Result<(), String> {
+        if let Some(child) = app.core.as_mut() {
+            let stop = (|| -> std::io::Result<()> {
+                if child.try_wait()?.is_none() {
+                    if let Err(why) = child.kill() {
+                        if child.try_wait()?.is_none() { return Err(why); }
+                    } else {
+                        child.wait()?;
+                    }
+                }
+                Ok(())
+            })();
+            stop.map_err(|e| format!("无法停止核心：{e}"))?;
+            clear_core(app);
+        }
         Ok(())
     }
 
-    fn stop_core(app: &mut App) {
-        if let Some(mut child) = app.core.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    fn clear_core(app: &mut App) {
+        app.core = None;
+        app.checking = false;
+        app.controller = None;
+        app.requested_mode = None;
+        app.current_mode = None;
     }
 
     fn set_proxy_checkbox(app: &App, checked: bool) {
@@ -797,42 +928,67 @@ mod app {
     }
 
     fn toggle_proxy() {
-        let mut complaint: Option<(usize, &'static str, u32)> = None;
-        APP.with(|slot| {
+        let complaint = APP.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(app) = slot.as_mut() else { return };
-            let checked =
-                unsafe { SendMessageW(hwnd(app.proxy), BM_GETCHECK, 0, 0) } == 1;
-            if checked {
-                if app.core.is_none() {
-                    set_proxy_checkbox(app, false);
-                    complaint = Some((app.window, "先启动核心，再开系统代理。", MB_ICONINFORMATION));
-                    return;
-                }
-                app.saved_proxy = Some(read_proxy());
-                if write_proxy(Some(1), Some(&format!("127.0.0.1:{MIXED_PORT}"))) {
-                    app.proxy_on = true;
-                } else {
-                    set_proxy_checkbox(app, false);
-                    complaint = Some((app.window, "写系统代理失败。", MB_ICONERROR));
-                }
-            } else {
-                restore_proxy(app);
-            }
+            let app = slot.as_mut()?;
+            let checked = unsafe { SendMessageW(hwnd(app.proxy), BM_GETCHECK, 0, 0) } == 1;
+            let result = if checked { enable_proxy(app) } else { restore_proxy(app) };
+            set_proxy_checkbox(app, app.proxy_on);
+            result.err().map(|why| (app.window, why))
         });
-        if let Some((window, text, icon)) = complaint {
-            message_box(window, text, MB_OK | icon);
+        if let Some((window, why)) = complaint {
+            message_box(window, &why, MB_OK | MB_ICONERROR);
         }
         refresh(true);
     }
 
-    fn restore_proxy(app: &mut App) {
-        if !app.proxy_on {
-            return;
+    fn enable_proxy(app: &mut App) -> Result<(), String> {
+        let Some(child) = app.core.as_ref().filter(|_| !app.checking) else {
+            return Err("先启动核心，再开系统代理。".into());
+        };
+        if !owns_listener(child.id(), MIXED_PORT) {
+            return Err("核心尚未监听代理端口，或端口已被其他程序占用。".into());
         }
-        let (enable, server) = app.saved_proxy.take().unwrap_or((None, None));
-        write_proxy(enable, server.as_deref());
+        if app.proxy_on { return Ok(()); }
+        restore_proxy(app)?;
+        let key = internet_settings()?;
+        app.saved_proxy = Some([
+            read_value(&key, PROXY_NAMES[0])?,
+            read_value(&key, PROXY_NAMES[1])?,
+            read_value(&key, PROXY_NAMES[2])?,
+        ]);
+        let server: Vec<u8> = wide(&format!("127.0.0.1:{MIXED_PORT}"))
+            .into_iter().flat_map(u16::to_le_bytes).collect();
+        let write = write_value(&key, PROXY_NAMES[1], Some((REG_SZ, &server)))
+            .and_then(|()| write_value(&key, PROXY_NAMES[2], None))
+            .and_then(|()| write_value(&key, PROXY_NAMES[0], Some((REG_DWORD, &1u32.to_le_bytes()))))
+            .and_then(|()| refresh_proxy());
+        if let Err(why) = write {
+            return Err(match restore_proxy(app) {
+                Ok(()) => format!("设置系统代理失败：{why}"),
+                Err(rollback) => format!("设置系统代理失败：{why}；{rollback}"),
+            });
+        }
+        app.proxy_on = true;
+        Ok(())
+    }
+
+    fn restore_proxy(app: &mut App) -> Result<(), String> {
         app.proxy_on = false;
+        set_proxy_checkbox(app, false);
+        let Some(saved) = app.saved_proxy.as_ref() else { return Ok(()) };
+        let restore = (|| {
+            let key = internet_settings()?;
+            let mut result = Ok(());
+            for (name, value) in PROXY_NAMES.into_iter().zip(saved) {
+                let value = value.as_ref().map(|(kind, data)| (*kind, data.as_slice()));
+                result = result.and(write_value(&key, name, value));
+            }
+            result.and(refresh_proxy())
+        })();
+        restore.map_err(|e| format!("恢复系统代理失败，将重试：{e}"))?;
+        app.saved_proxy = None;
+        Ok(())
     }
 
     struct RegKey(*mut c_void);
@@ -843,222 +999,299 @@ mod app {
         }
     }
 
-    fn internet_settings() -> Option<RegKey> {
+    fn registry_result(code: u32) -> Result<(), String> {
+        if code == ERROR_SUCCESS { Ok(()) } else { Err(std::io::Error::from_raw_os_error(code as i32).to_string()) }
+    }
+
+    fn internet_settings() -> Result<RegKey, String> {
         let path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-        let mut key: *mut c_void = null_mut();
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                path.as_ptr(),
-                0,
-                KEY_READ | KEY_WRITE,
-                &mut key,
-            )
-        };
-        (status == ERROR_SUCCESS).then_some(RegKey(key))
+        let mut key = null_mut();
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut key) };
+        registry_result(status)?;
+        Ok(RegKey(key))
     }
 
-    fn read_proxy() -> (Option<u32>, Option<String>) {
-        let Some(key) = internet_settings() else {
-            return (None, None);
-        };
-        (read_dword(&key, "ProxyEnable"), read_string(&key, "ProxyServer"))
-    }
-
-    fn read_dword(key: &RegKey, name: &str) -> Option<u32> {
+    fn read_value(key: &RegKey, name: &str) -> Result<Option<(u32, Vec<u8>)>, String> {
         let name = wide(name);
-        let mut value = 0u32;
-        let mut size = 4u32;
-        let status = unsafe {
-            RegQueryValueExW(
-                key.0,
-                name.as_ptr(),
-                null_mut(),
-                null_mut(),
-                (&mut value as *mut u32).cast::<u8>(),
-                &mut size,
-            )
-        };
-        (status == ERROR_SUCCESS && size == 4).then_some(value)
+        let mut size = 0;
+        let status = unsafe { RegQueryValueExW(key.0, name.as_ptr(), null(), null_mut(), null_mut(), &mut size) };
+        if status == ERROR_FILE_NOT_FOUND { return Ok(None); }
+        registry_result(status)?;
+        for _ in 0..3 {
+            if size > 1024 * 1024 { return Err("原代理设置过大，未修改注册表".into()); }
+            let mut data = vec![0u8; size as usize];
+            let mut kind = 0;
+            let status = unsafe { RegQueryValueExW(key.0, name.as_ptr(), null(), &mut kind, data.as_mut_ptr(), &mut size) };
+            if status == ERROR_MORE_DATA { continue; }
+            if status == ERROR_FILE_NOT_FOUND { return Ok(None); }
+            registry_result(status)?;
+            data.truncate(size as usize);
+            return Ok(Some((kind, data)));
+        }
+        Err("读取时系统代理设置反复变化，未修改注册表".into())
     }
 
-    fn read_string(key: &RegKey, name: &str) -> Option<String> {
+    fn write_value(key: &RegKey, name: &str, value: Option<(u32, &[u8])>) -> Result<(), String> {
         let name = wide(name);
-        let mut size = 0u32;
-        let status = unsafe {
-            RegQueryValueExW(key.0, name.as_ptr(), null_mut(), null_mut(), null_mut(), &mut size)
-        };
-        if status != ERROR_SUCCESS || size == 0 {
-            return None;
+        match value {
+            Some((kind, data)) => registry_result(unsafe {
+                RegSetValueExW(key.0, name.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32)
+            }),
+            None => match unsafe { RegDeleteValueW(key.0, name.as_ptr()) } {
+                ERROR_FILE_NOT_FOUND => Ok(()),
+                code => registry_result(code),
+            },
         }
-        let mut buffer = vec![0u8; size as usize];
-        let status = unsafe {
-            RegQueryValueExW(
-                key.0,
-                name.as_ptr(),
-                null_mut(),
-                null_mut(),
-                buffer.as_mut_ptr(),
-                &mut size,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return None;
-        }
-        let units: Vec<u16> = buffer[..size as usize]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
-        Some(String::from_utf16_lossy(&units[..end]))
     }
 
-    fn write_proxy(enable: Option<u32>, server: Option<&str>) -> bool {
-        let Some(key) = internet_settings() else {
-            return false;
-        };
-        let ok_enable = match enable {
-            Some(value) => set_value(&key, "ProxyEnable", REG_DWORD, &value.to_le_bytes()),
-            None => delete_value(&key, "ProxyEnable"),
-        };
-        let ok_server = match server {
-            Some(value) => {
-                let bytes: Vec<u8> = wide(value)
-                    .iter()
-                    .flat_map(|unit| unit.to_le_bytes())
-                    .collect();
-                set_value(&key, "ProxyServer", REG_SZ, &bytes)
+    fn refresh_proxy() -> Result<(), String> {
+        let mut result = Ok(());
+        for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
+            if unsafe { InternetSetOptionW(null(), option, null(), 0) } == 0 {
+                result = Err(std::io::Error::last_os_error().to_string());
             }
-            None => delete_value(&key, "ProxyServer"),
-        };
-        unsafe {
-            InternetSetOptionW(null(), INTERNET_OPTION_SETTINGS_CHANGED, null(), 0);
-            InternetSetOptionW(null(), INTERNET_OPTION_REFRESH, null(), 0);
         }
-        ok_enable && ok_server
+        result
     }
 
-    fn set_value(key: &RegKey, name: &str, kind: u32, data: &[u8]) -> bool {
-        let name = wide(name);
-        let status = unsafe {
-            RegSetValueExW(key.0, name.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32)
-        };
-        status == ERROR_SUCCESS
-    }
-
-    fn delete_value(key: &RegKey, name: &str) -> bool {
-        let name = wide(name);
-        // ERROR_FILE_NOT_FOUND (2) means the value was already absent.
-        let status = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
-        status == ERROR_SUCCESS || status == 2
+    fn owns_listener(pid: u32, port: u16) -> bool {
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER};
+        const AF_INET: u32 = 2;
+        let mut size = 0;
+        if unsafe { GetExtendedTcpTable(null_mut(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) } != ERROR_INSUFFICIENT_BUFFER {
+            return false;
+        }
+        for _ in 0..3 {
+            if !(4..=16 * 1024 * 1024).contains(&size) { return false; }
+            let mut table = vec![0u32; (size as usize).div_ceil(4)];
+            let code = unsafe { GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+            if code == ERROR_INSUFFICIENT_BUFFER { continue; }
+            if code != ERROR_SUCCESS { return false; }
+            let mut found = false;
+            for row in table[1..].chunks_exact(6).take(table[0] as usize) {
+                let [_, addr, bound, _, _, owner] = row else { return false };
+                if u16::from_be(*bound as u16) != port || (*addr != 0 && addr.to_ne_bytes() != [127, 0, 0, 1]) { continue; }
+                if *owner != pid { return false; }
+                found = true;
+            }
+            return found;
+        }
+        false
     }
 
     fn change_mode() {
-        let (window, index, running) = APP.with(|slot| {
-            let slot = slot.borrow();
-            let app = slot.as_ref().expect("app");
-            let index = unsafe { SendMessageW(hwnd(app.mode), CB_GETCURSEL, 0, 0) };
-            (app.window, index, app.core.is_some())
-        });
-        if !running {
-            return;
-        }
-        let Some(mode) = usize::try_from(index).ok().and_then(|i| MODES.get(i)) else {
-            return;
-        };
-        let body = format!("{{\"mode\":\"{mode}\"}}");
-        if http("PUT", "/configs", Some(&body)).is_none() {
-            message_box(window, "模式切换失败（核心接口无响应）。", MB_OK | MB_ICONERROR);
-        }
-        refresh(true);
-    }
-
-    /// Plain HTTP/1.1 to the loopback controller; no TLS is involved.
-    fn http(method: &str, path: &str, body: Option<&str>) -> Option<String> {
-        let addr = CONTROLLER.parse().ok()?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).ok()?;
-        stream.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
-        let body = body.unwrap_or("");
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {CONTROLLER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).ok()?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response).ok()?;
-        let (head, body) = response.split_once("\r\n\r\n")?;
-        head.contains(" 200").then(|| body.to_string())
-    }
-
-    fn current_mode() -> Option<usize> {
-        let body = http("GET", "/configs", None)?;
-        let at = body.find("\"mode\"")?;
-        let rest = &body[at..];
-        MODES.iter().position(|mode| rest.contains(&format!("\"{mode}\"")))
-    }
-
-    fn set_status(text: &str) {
-        APP.with(|slot| {
-            if let Some(app) = slot.borrow_mut().as_mut() {
-                set_text(app.status, text);
-                app.last_status = text.to_string();
-            }
-        });
-    }
-
-    fn refresh(force: bool) {
         APP.with(|slot| {
             let mut slot = slot.borrow_mut();
             let Some(app) = slot.as_mut() else { return };
-            let mut exited = false;
+            let index = unsafe { SendMessageW(hwnd(app.mode), CB_GETCURSEL, 0, 0) };
+            if app.core.is_some() && !app.checking {
+                app.requested_mode = usize::try_from(index).ok().filter(|i| *i < MODES.len());
+            }
+        });
+        refresh(false);
+    }
+
+    fn controller_mode(pid: u32, mode: Option<usize>) -> Result<usize, String> {
+        const CONTROLLER_PORT: u16 = 9090;
+        if !owns_listener(pid, CONTROLLER_PORT) {
+            return Err("核心尚未监听控制端口，或端口已被其他程序占用".into());
+        }
+        let session = InternetHandle::open(INTERNET_OPEN_TYPE_DIRECT, 1500)?;
+        let host = wide("127.0.0.1");
+        let connection = InternetHandle::new(unsafe {
+            InternetConnectW(session.0, host.as_ptr(), CONTROLLER_PORT, null(), null(), INTERNET_SERVICE_HTTP, 0, 0)
+        })?;
+        let verb = wide(if mode.is_some() { "PATCH" } else { "GET" });
+        let path = wide("/configs");
+        let request = InternetHandle::new(unsafe {
+            HttpOpenRequestW(connection.0, verb.as_ptr(), path.as_ptr(), null(), null(), null(),
+                INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI
+                    | INTERNET_FLAG_NO_AUTO_REDIRECT | INTERNET_FLAG_NO_AUTH | INTERNET_FLAG_NO_COOKIES, 0)
+        })?;
+        // PATCH changes general settings such as mode; PUT reloads a profile.
+        let body = mode.map_or_else(String::new, |mode| format!("{{\"mode\":\"{}\"}}", MODES[mode]));
+        let headers = wide("Content-Type: application/json\r\n");
+        if mode.is_some() && !owns_listener(pid, CONTROLLER_PORT) {
+            return Err("核心控制器已停止".into());
+        }
+        if unsafe { HttpSendRequestW(request.0, headers.as_ptr(), (headers.len() - 1) as u32,
+            body.as_ptr().cast(), body.len() as u32) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let status = request.status()?;
+        if !(200..300).contains(&status) { return Err(format!("HTTP {status}")); }
+        if let Some(mode) = mode { return Ok(mode); }
+        let bytes = request.read(1024 * 1024, Instant::now() + Duration::from_secs(3))?;
+        parse_mode(&bytes).ok_or_else(|| "控制器没有返回已知的 mode".into())
+    }
+
+    fn parse_mode(bytes: &[u8]) -> Option<usize> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        for (at, key) in text.match_indices("\"mode\"") {
+            let tail = &text[at + key.len()..];
+            if let Some((value, _)) = tail.trim_start().strip_prefix(':').and_then(|tail| tail.trim_start().strip_prefix('"')).and_then(|tail| tail.split_once('"')) {
+                return MODES.iter().position(|mode| value.eq_ignore_ascii_case(mode));
+            }
+        }
+        None
+    }
+
+    fn poll_controller(app: &mut App) -> Option<String> {
+        let pid = app.core.as_ref().filter(|_| !app.checking)?.id();
+        let mut complaint = None;
+        if let Some((mode, rx)) = app.controller.as_ref() {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Err("请求已中断".into()),
+            };
+            match result {
+                Ok(index) => app.current_mode = Some(index),
+                Err(why) if mode.is_some() => complaint = Some(format!("模式切换失败：{why}")),
+                Err(_) => app.current_mode = None,
+            }
+            app.controller = None;
+        }
+        let mode = app.requested_mode.take();
+        if mode.is_none() {
+            let index = app.current_mode.unwrap_or(usize::MAX);
+            unsafe { SendMessageW(hwnd(app.mode), CB_SETCURSEL, index, 0) };
+        }
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(controller_mode(pid, mode));
+        }) {
+            Ok(_) => app.controller = Some((mode, rx)),
+            Err(why) if mode.is_some() => complaint = Some(format!("无法执行模式切换：{why}")),
+            Err(_) => {}
+        }
+        complaint
+    }
+
+    fn refresh(force: bool) {
+        let complaint = APP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let app = slot.as_mut()?;
+            let mut complaint = None;
             if let Some(child) = app.core.as_mut() {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    exited = true;
+                if let Ok(Some(exit)) = child.try_wait() {
+                    let checked = app.checking;
+                    clear_core(app);
+                    if checked {
+                        if exit.success() {
+                            match spawn_core(false) {
+                                Ok(core) => app.core = Some(core),
+                                Err(why) => complaint = Some(why),
+                            }
+                        } else {
+                            complaint = Some(format!("配置校验未通过（{exit}）：\n{}", log_tail().trim()));
+                        }
+                    }
+                    if let Err(why) = restore_proxy(app) {
+                        complaint.get_or_insert(why);
+                    }
                 }
             }
-            if exited {
-                app.core = None;
-                if app.proxy_on {
-                    set_proxy_checkbox(app, false);
-                    restore_proxy(app);
-                }
+            if !app.proxy_on && app.saved_proxy.is_some() {
+                let _ = restore_proxy(app);
             }
-            let running = app.core.is_some();
-            set_text(app.start, if running { "停止核心" } else { "启动核心" });
-            let mode = if running { current_mode() } else { None };
-            if let Some(mode) = mode {
-                unsafe { SendMessageW(hwnd(app.mode), CB_SETCURSEL, mode, 0) };
-            }
-            let status = if running {
+            let running = app.core.is_some() && !app.checking;
+            set_text(app.start, if app.checking { "取消校验" } else if running { "停止核心" } else { "启动核心" });
+            if let Some(why) = poll_controller(app) { complaint.get_or_insert(why); }
+            let mut status = if app.checking {
+                "核心：正在校验配置".to_string()
+            } else if running {
                 format!(
                     "核心：运行中｜代理 127.0.0.1:{MIXED_PORT}｜模式 {}｜系统代理 {}",
-                    mode.map_or("未知", |mode| MODE_LABELS[mode]),
+                    app.current_mode.map_or("未知", |mode| MODE_LABELS[mode]),
                     if app.proxy_on { "开" } else { "关" }
                 )
             } else {
                 "核心：已停止".to_string()
             };
+            if !app.proxy_on && app.saved_proxy.is_some() { status.push_str("｜代理待恢复"); }
+            if app.import.is_some() { status.push_str("｜正在下载订阅…"); }
             if force || status != app.last_status {
                 set_text(app.status, &status);
                 app.last_status = status;
             }
             let tail = log_tail();
             if force || tail != app.last_log {
-                set_text(app.log, &tail.replace('\n', "\r\n"));
+                set_text(app.log, &tail.replace("\r\n", "\n").replace('\n', "\r\n"));
+                let end = unsafe { GetWindowTextLengthW(hwnd(app.log)) } as usize;
                 unsafe {
-                    SendMessageW(hwnd(app.log), EM_SETSEL, usize::MAX, -1);
+                    SendMessageW(hwnd(app.log), EM_SETSEL, end, end as LPARAM);
                     SendMessageW(hwnd(app.log), EM_SCROLLCARET, 0, 0);
                 }
                 app.last_log = tail;
             }
+            complaint.map(|why| (app.window, why))
         });
+        if let Some((window, why)) = complaint {
+            message_box(window, &why, MB_OK | MB_ICONERROR);
+        }
     }
 
     fn log_tail() -> String {
-        let Ok(bytes) = std::fs::read(log_path()) else {
-            return String::new();
-        };
-        let start = bytes.len().saturating_sub(16 * 1024);
-        String::from_utf8_lossy(&bytes[start..]).into_owned()
+        fn read_tail() -> std::io::Result<String> {
+            const LIMIT: u64 = 16 * 1024;
+            let mut file = std::fs::File::open(log_path())?;
+            let start = file.metadata()?.len().saturating_sub(LIMIT);
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::new();
+            file.take(LIMIT).read_to_end(&mut bytes)?;
+            let mut slice = bytes.as_slice();
+            if start != 0 {
+                while slice.first().is_some_and(|byte| byte & 0xc0 == 0x80) { slice = &slice[1..]; }
+            }
+            if let Err(error) = std::str::from_utf8(slice) {
+                if error.error_len().is_none() { slice = &slice[..error.valid_up_to()]; }
+            }
+            Ok(String::from_utf8_lossy(slice).replace('\0', "�"))
+        }
+        read_tail().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{base64_decode, parse_mode, rewrite_runtime, subscription_content};
+
+        #[test]
+        fn rewrite_only_replaces_root_fields() {
+            let input = concat!("\u{feff}--- # start\r\n'mixed-port' : 1080\r\nmixed-port: 8888\r\n",
+                "\"secret\": |\r\n  old-value\r\nallow-lan: true\r\nexternal-controller: 0.0.0.0:80\r\n",
+                "proxy-groups:\r\n- name: test\r\n  secret: keep\r\n  mixed-port: 1\r\nmode: global\r\n...");
+            let expected = concat!("--- # start\nmixed-port: 7890\nexternal-controller: 127.0.0.1:9090\n",
+                "allow-lan: false\nproxy-groups:\n- name: test\n  secret: keep\n  mixed-port: 1\nmode: global\n...\n");
+            let result = rewrite_runtime(input).unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(rewrite_runtime(&result).unwrap(), result);
+        }
+
+        #[test]
+        fn unsafe_root_forms_are_rejected() {
+            for input in ["{secret: old}", "? secret\n: old", "<<: *parent",
+                "rules: []\n---\nsecret: old", "\"secr\\x65t\": old"]
+            {
+                assert!(rewrite_runtime(input).is_err(), "{input}");
+            }
+        }
+
+        #[test]
+        fn subscription_distinguishes_yaml_and_error_pages() {
+            let plain = b"rules:\n- MATCH,DIRECT\n";
+            assert_eq!(subscription_content(plain.to_vec()).unwrap().as_slice(), plain);
+            let wrapped = b"cnVsZXM6Ci0gTUFUQ0gsRElSRUNUCg==";
+            assert_eq!(subscription_content(wrapped.to_vec()).unwrap().as_slice(), plain);
+            assert!(subscription_content(b"77u/PGh0bWw+YmFkPC9odG1sPg==".to_vec()).is_err());
+            assert!(base64_decode("Y=Q=").is_none());
+        }
+
+        #[test]
+        fn current_mode_is_the_value_not_a_later_rule_string() {
+            assert_eq!(parse_mode(br#"{"mode":"Global","other":"rule"}"#), Some(1));
+            assert_eq!(parse_mode(br#"{"mode":"unknown","other":"direct"}"#), None);
+        }
     }
 }
