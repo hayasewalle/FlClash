@@ -1,0 +1,66 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 009e73a..1beff4f 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -5,6 +5,7 @@ CMAKE_GENERATOR_aarch64_pc_windows_msvc = "Ninja"
+ CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc = { value = "cmake/boring-arm64-windows.cmake", relative = true }
+ CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "cmake/boring-x64-windows.cmake", relative = true }
+ CMAKE_TOOLCHAIN_FILE_i686_pc_windows_msvc = { value = "cmake/boring-x86-windows.cmake", relative = true }
++CMAKE_TOOLCHAIN_FILE_i686_win7_windows_msvc = { value = "cmake/boring-x86-win7-windows.cmake", relative = true }
+ 
+ [alias]
+ xtask = "run -p xtask --"
+diff --git a/cmake/boring-x86-win7-windows.cmake b/cmake/boring-x86-win7-windows.cmake
+new file mode 100644
+index 0000000..1863197
+--- /dev/null
++++ b/cmake/boring-x86-win7-windows.cmake
+@@ -0,0 +1,5 @@
++include_guard(GLOBAL)
++set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
++set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
++set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
++add_compile_definitions(_WIN32_WINNT=0x0601 WINVER=0x0601)
+diff --git a/crates/platform/src/home/win_secure/mod.rs b/crates/platform/src/home/win_secure/mod.rs
+index 6b48039..10837da 100644
+--- a/crates/platform/src/home/win_secure/mod.rs
++++ b/crates/platform/src/home/win_secure/mod.rs
+@@ -20,8 +20,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
+ };
+ use windows_sys::Win32::Foundation::{
+     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+-    INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_INVALID_PARAMETER,
+-    STATUS_NOT_SUPPORTED, UNICODE_STRING,
++    INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_INVALID_INFO_CLASS,
++    STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, UNICODE_STRING,
+ };
+ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+ use windows_sys::Win32::Storage::FileSystem::{
+@@ -304,7 +304,10 @@ fn rename_in_dir(handle: HANDLE, dir: &OwnedHandle, target: &OsStr) -> io::Resul
+             Flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+         },
+     );
+-    let status = if status == STATUS_INVALID_PARAMETER || status == STATUS_NOT_SUPPORTED {
++    let status = if matches!(
++        status,
++        STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
++    ) {
+         invoke(
+             &mut buf,
+             FileRenameInformation,
+diff --git a/crates/tsnet/src/lib.rs b/crates/tsnet/src/lib.rs
+index 9536b5c..27f9ce0 100644
+--- a/crates/tsnet/src/lib.rs
++++ b/crates/tsnet/src/lib.rs
+@@ -176,6 +176,11 @@ impl Library {
+ 
+     /// Runs once; a library that fails its check is not replaced by another candidate.
+     fn load() -> Result<Library, LoadError> {
++        if cfg!(target_vendor = "win7") {
++            return Err(LoadError::Stage(
++                "Tailscale is disabled on Windows 7".to_string(),
++            ));
++        }
+         let mut causes = Vec::new();
+         let elevated = concord_platform::is_setuid_elevated();
+         let loaded = candidates(elevated).into_iter().find_map(|path| {

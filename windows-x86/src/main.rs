@@ -24,14 +24,14 @@ mod app {
     use std::cell::RefCell;
     use std::ffi::{c_void, OsString};
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::ptr::{null, null_mut};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
@@ -47,6 +47,7 @@ mod app {
         INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SEND_TIMEOUT,
         INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_SERVICE_HTTP,
     };
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -136,6 +137,7 @@ mod app {
         controller: Option<ControllerJob>,
         requested_mode: Option<usize>,
         current_mode: Option<usize>,
+        controller_error: Option<String>,
         profile: Option<PathBuf>,
         proxy_on: bool,
         saved_proxy: Option<ProxySnapshot>,
@@ -179,6 +181,61 @@ mod app {
 
     fn core_home() -> PathBuf {
         base_dir().join("home")
+    }
+
+    fn geo_candidate(bundled: &str, name: &str) -> bool {
+        name.eq_ignore_ascii_case(bundled)
+            || (bundled == "geoip.metadb"
+                && (name.eq_ignore_ascii_case("Country.mmdb") || name.eq_ignore_ascii_case("geoip.db")))
+    }
+
+    fn has_geo(home: &Path, bundled: &str) -> std::io::Result<bool> {
+        for entry in std::fs::read_dir(home)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|name| geo_candidate(bundled, name))
+                && !entry.file_type()?.is_dir()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn seed_geo(package: &Path, home: &Path, name: &str) -> std::io::Result<()> {
+        if has_geo(home, name)? {
+            return Ok(());
+        }
+        let mut source = match std::fs::File::open(package.join(name)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = home.join(format!(".{name}.{stamp}.tmp"));
+        let mut output = std::fs::File::create_new(&temp)?;
+        let result = (|| {
+            std::io::copy(&mut source, &mut output)?;
+            output.sync_all()?;
+            drop(output);
+            if has_geo(home, name)? {
+                return std::fs::remove_file(&temp);
+            }
+            // Unlike std::fs::rename, MoveFileW never replaces a racing destination.
+            let wide_path = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+            let from = wide_path(&temp);
+            let to = wide_path(&home.join(name));
+            if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
     }
 
     fn log_path() -> PathBuf {
@@ -321,7 +378,7 @@ mod app {
         }
         SendMessageW(hwnd(mode), CB_SETCURSEL, 0, 0);
         let status = control(
-            window, instance, "STATIC", "核心：已停止", 0, 0, 12, 122, 668, 20, ID_STATUS,
+            window, instance, "STATIC", "核心：已停止", 0, 0, 12, 122, 716, 40, ID_STATUS,
         );
         let log = control(
             window,
@@ -331,9 +388,9 @@ mod app {
             ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER,
             WS_EX_CLIENTEDGE,
             12,
-            148,
+            168,
             716,
-            356,
+            336,
             ID_LOG,
         );
         let mut app = App {
@@ -351,6 +408,7 @@ mod app {
             controller: None,
             requested_mode: None,
             current_mode: None,
+            controller_error: None,
             profile: None,
             proxy_on: false,
             saved_proxy: None,
@@ -868,7 +926,12 @@ mod app {
             return Err(format!("同目录找不到核心：{}", core.display()));
         }
         prepare_runtime(profile)?;
-        std::fs::create_dir_all(core_home()).map_err(|e| e.to_string())?;
+        let home = core_home();
+        std::fs::create_dir_all(&home).map_err(|e| format!("无法创建核心目录 {}：{e}", home.display()))?;
+        let package = exe_dir();
+        for name in ["geoip.metadb", "GeoSite.dat", "ASN.mmdb"] {
+            seed_geo(&package, &home, name).map_err(|e| format!("预置地理数据 {name} 失败：{e}"))?;
+        }
         app.core = Some(spawn_core(true)?);
         app.checking = true;
         Ok(())
@@ -919,6 +982,7 @@ mod app {
         app.controller = None;
         app.requested_mode = None;
         app.current_mode = None;
+        app.controller_error = None;
     }
 
     fn set_proxy_checkbox(app: &App, checked: bool) {
@@ -1120,10 +1184,20 @@ mod app {
             return Err(std::io::Error::last_os_error().to_string());
         }
         let status = request.status()?;
-        if !(200..300).contains(&status) { return Err(format!("HTTP {status}")); }
+        if !(200..300).contains(&status) { return Err(controller_http_error(status)); }
         if let Some(mode) = mode { return Ok(mode); }
         let bytes = request.read(1024 * 1024, Instant::now() + Duration::from_secs(3))?;
         parse_mode(&bytes).ok_or_else(|| "控制器没有返回已知的 mode".into())
+    }
+
+    fn controller_http_error(status: u32) -> String {
+        let reason = match status {
+            401 | 403 => "鉴权被拒绝",
+            404 => "找不到配置接口",
+            503 => "服务暂不可用，配置可能尚未应用",
+            _ => "请求失败",
+        };
+        format!("{reason}（HTTP {status}）")
     }
 
     fn parse_mode(bytes: &[u8]) -> Option<usize> {
@@ -1137,6 +1211,25 @@ mod app {
         None
     }
 
+    fn controller_state(
+        previous: Option<usize>,
+        result: Result<usize, String>,
+    ) -> (Option<usize>, Option<String>) {
+        match result {
+            Ok(index) => (Some(index), None),
+            Err(why) => (previous, Some(why)),
+        }
+    }
+
+    fn mode_status(mode: Option<usize>, error: Option<&str>) -> String {
+        let label = mode.map_or("未知", |index| MODE_LABELS[index]);
+        match error {
+            Some(why) if mode.is_some() => format!("模式 {label}（控制器：{why}）"),
+            Some(why) => format!("模式 {label}（{why}）"),
+            None => format!("模式 {label}"),
+        }
+    }
+
     fn poll_controller(app: &mut App) -> Option<String> {
         let pid = app.core.as_ref().filter(|_| !app.checking)?.id();
         let mut complaint = None;
@@ -1146,25 +1239,28 @@ mod app {
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => Err("请求已中断".into()),
             };
-            match result {
-                Ok(index) => app.current_mode = Some(index),
-                Err(why) if mode.is_some() => complaint = Some(format!("模式切换失败：{why}")),
-                Err(_) => app.current_mode = None,
+            (app.current_mode, app.controller_error) = controller_state(app.current_mode, result);
+            if mode.is_some() {
+                complaint = app.controller_error.as_ref().map(|why| format!("模式切换失败：{why}"));
             }
             app.controller = None;
         }
         let mode = app.requested_mode.take();
-        if mode.is_none() {
-            let index = app.current_mode.unwrap_or(usize::MAX);
-            unsafe { SendMessageW(hwnd(app.mode), CB_SETCURSEL, index, 0) };
-        }
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new().spawn(move || {
             let _ = tx.send(controller_mode(pid, mode));
         }) {
             Ok(_) => app.controller = Some((mode, rx)),
-            Err(why) if mode.is_some() => complaint = Some(format!("无法执行模式切换：{why}")),
-            Err(_) => {}
+            Err(why) => {
+                app.controller_error = Some(format!("无法创建控制器请求线程：{why}"));
+                if mode.is_some() {
+                    complaint = Some(format!("无法执行模式切换：{why}"));
+                }
+            }
+        }
+        if mode.is_none() || app.controller.is_none() {
+            let index = app.current_mode.unwrap_or(usize::MAX);
+            unsafe { SendMessageW(hwnd(app.mode), CB_SETCURSEL, index, 0) };
         }
         complaint
     }
@@ -1203,8 +1299,8 @@ mod app {
                 "核心：正在校验配置".to_string()
             } else if running {
                 format!(
-                    "核心：运行中｜代理 127.0.0.1:{MIXED_PORT}｜模式 {}｜系统代理 {}",
-                    app.current_mode.map_or("未知", |mode| MODE_LABELS[mode]),
+                    "核心：运行中｜代理 127.0.0.1:{MIXED_PORT}｜{}｜系统代理 {}",
+                    mode_status(app.current_mode, app.controller_error.as_deref()),
                     if app.proxy_on { "开" } else { "关" }
                 )
             } else {
@@ -1255,7 +1351,74 @@ mod app {
 
     #[cfg(test)]
     mod tests {
-        use super::{base64_decode, parse_mode, rewrite_runtime, subscription_content};
+        use super::{
+            base64_decode, controller_http_error, controller_state, geo_candidate, mode_status,
+            parse_mode, rewrite_runtime, seed_geo, subscription_content,
+        };
+        use std::fs;
+        use std::time::SystemTime;
+
+        #[test]
+        fn geo_candidates_match_core_names_case_insensitively() {
+            for name in ["COUNTRY.mmdb", "GeoIP.db", "geoip.metadb", "GEOIP.METADB"] {
+                assert!(geo_candidate("geoip.metadb", name), "{name}");
+            }
+            assert!(geo_candidate("GeoSite.dat", "geosite.DAT"));
+            assert!(geo_candidate("ASN.mmdb", "asn.MMDB"));
+            assert!(!geo_candidate("ASN.mmdb", "GeoLite2-ASN.mmdb"));
+            assert!(!geo_candidate("geoip.metadb", "ASN.mmdb"));
+            assert!(!geo_candidate("GeoSite.dat", "GeoSite.dat.tmp"));
+        }
+
+        #[test]
+        fn geo_seed_only_fills_gaps_and_cleans_up_failed_moves() {
+            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+            let package = std::env::temp_dir().join(format!("flclash32-geo-{stamp}"));
+            let home = package.join("home");
+            fs::create_dir(&package).unwrap();
+            fs::create_dir(&home).unwrap();
+            seed_geo(&package, &home, "ASN.mmdb").unwrap();
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+
+            fs::write(package.join("geoip.metadb"), b"bundled").unwrap();
+            fs::write(home.join("Country.MMDB"), b"user").unwrap();
+            seed_geo(&package, &home, "geoip.metadb").unwrap();
+            assert!(!home.join("geoip.metadb").exists());
+            assert_eq!(fs::read(home.join("Country.MMDB")).unwrap(), b"user");
+
+            fs::write(package.join("ASN.mmdb"), b"bundled").unwrap();
+            seed_geo(&package, &home, "ASN.mmdb").unwrap();
+            assert_eq!(fs::read(home.join("ASN.mmdb")).unwrap(), b"bundled");
+            fs::write(home.join("ASN.mmdb"), b"updated").unwrap();
+            seed_geo(&package, &home, "ASN.mmdb").unwrap();
+            assert_eq!(fs::read(home.join("ASN.mmdb")).unwrap(), b"updated");
+
+            fs::write(package.join("GeoSite.dat"), b"bundled").unwrap();
+            fs::create_dir(home.join("GeoSite.dat")).unwrap();
+            assert!(seed_geo(&package, &home, "GeoSite.dat").is_err());
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 3);
+            fs::remove_dir_all(package).unwrap();
+        }
+
+        #[test]
+        fn controller_errors_keep_the_last_confirmed_mode_until_recovery() {
+            let (mode, error) = controller_state(None, Err("未监听".into()));
+            assert_eq!(mode_status(mode, error.as_deref()), "模式 未知（未监听）");
+            let (mode, error) = controller_state(mode, Ok(0));
+            assert_eq!(mode_status(mode, error.as_deref()), "模式 规则");
+            let (mode, error) = controller_state(mode, Err("请求已中断".into()));
+            assert_eq!(mode_status(mode, error.as_deref()), "模式 规则（控制器：请求已中断）");
+            assert_eq!(controller_state(mode, Ok(1)), (Some(1), None));
+        }
+
+        #[test]
+        fn controller_http_errors_explain_status_codes() {
+            for status in [401, 403] {
+                assert!(controller_http_error(status).contains("鉴权"));
+            }
+            assert!(controller_http_error(503).contains("配置可能尚未应用"));
+            assert!(controller_http_error(502).contains("HTTP 502"));
+        }
 
         #[test]
         fn rewrite_only_replaces_root_fields() {

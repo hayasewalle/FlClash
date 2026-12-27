@@ -38,6 +38,7 @@ Xeon E5 v1/v2 没有 AVX2（v3 起才有），所以全部二进制按 **i686 + 
 ## 下载 / 构建
 
 - 下载：本仓库 Releases 里的 `FlClash-<版本>-windows-x86-portable.zip`（打 `v*` tag 时由 CI 自动附上），或 Actions 里 `windows-x86` 工作流的 artifact。解压后运行 `FlClash32.exe`，`concord.exe`/`helper.exe` 必须和它同目录。
+- 保留同目录预置的 `geoip.metadb`、`GeoSite.dat`、`ASN.mmdb`，首次启动就不必直连 GitHub 下载这三份库。外壳只向 `%APPDATA%\FlClash32\home` 补齐缺失的库，不覆盖已有库（含核心识别的别名）。来源和校验值见 `GEO-DATA.txt`。
 - 本地构建（64 位 Windows 上交叉编译即可）：装 Rust 1.100.0 + `rustup target add i686-pc-windows-msvc`、NASM、Go 1.27.3、llvm-mingw（cgo 用），然后照 `.github/workflows/windows-x86.yml` 的步骤走：给 `concord` 子模块打补丁、把官方 wintun zip 里的 `bin/x86/wintun.dll` 放到 `concord/assets/wintun/x86/`，再分别构建核心、helper、外壳。
 
 ## 上游
