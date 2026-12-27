@@ -1,0 +1,100 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 7e1a9e1..009e73a 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -4,6 +4,7 @@ AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
+ CMAKE_GENERATOR_aarch64_pc_windows_msvc = "Ninja"
+ CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc = { value = "cmake/boring-arm64-windows.cmake", relative = true }
+ CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "cmake/boring-x64-windows.cmake", relative = true }
++CMAKE_TOOLCHAIN_FILE_i686_pc_windows_msvc = { value = "cmake/boring-x86-windows.cmake", relative = true }
+ 
+ [alias]
+ xtask = "run -p xtask --"
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 6eefa27..c272a1a 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -63,7 +63,7 @@ Dependencies that need a note:
+ - **boring / boring-sys 5.4** (BoringSSL for client fingerprints): `boring` is Apache-2.0 and `boring-sys` is MIT. The
+   BoringSSL sources `boring-sys` builds were not audited for this file. `aws-lc-rs` and `aws-lc-sys` declare ISC, MIT, MIT-0,
+   BSD-3-Clause and Apache-2.0 terms; the `fips` feature stays off because `aws-lc-fips-sys` declares the OpenSSL licence.
+-- **wintun.dll 0.14.1** (`assets/wintun/`, compiled into the Windows core): the unmodified amd64 and arm64 DLLs from
++- **wintun.dll 0.14.1** (`assets/wintun/`, compiled into the Windows core): the unmodified amd64, arm64 and x86 DLLs from
+   the official ZIP at https://www.wintun.net/builds/wintun-0.14.1.zip (SHA-256
+   `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`), under WireGuard LLC's Prebuilt Binaries
+   License in `assets/wintun/LICENSE.txt`. It allows redistribution alongside software that uses the DLL only through
+diff --git a/cmake/boring-x86-windows.cmake b/cmake/boring-x86-windows.cmake
+new file mode 100644
+index 0000000..3cf663d
+--- /dev/null
++++ b/cmake/boring-x86-windows.cmake
+@@ -0,0 +1,5 @@
++# 32-bit Windows (i686): MSVC's x86 default is already the SSE2 baseline every
++# Xeon E5 runs; nothing here may raise it to AVX. The cmake crate passes -A Win32
++# for i686-pc-windows-msvc, so only the runtime library needs pinning, as on x64.
++set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
++set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+diff --git a/crates/tsnet/build_plan.rs b/crates/tsnet/build_plan.rs
+index 00381ad..94a6cd0 100644
+--- a/crates/tsnet/build_plan.rs
++++ b/crates/tsnet/build_plan.rs
+@@ -136,6 +136,7 @@ pub fn go_target(os: &str, env: &str, arch: &str) -> Option<GoTarget> {
+         ("aarch64", _) => ("arm64", None),
+         ("x86_64", _) => ("amd64", None),
+         ("arm", "android") => ("arm", Some("7")),
++        ("x86", _) => ("386", None),
+         _ => return None,
+     };
+     Some(GoTarget { os, arch, arm })
+@@ -176,6 +177,7 @@ pub fn c_compiler(
+             ("clang".into(), rest)
+         }
+         "windows" if target.arch == "arm64" => ("aarch64-w64-mingw32-clang".into(), Vec::new()),
++        "windows" if target.arch == "386" => ("i686-w64-mingw32-clang".into(), Vec::new()),
+         "windows" => ("gcc".into(), Vec::new()),
+         _ => match named {
+             Some(program) => (program.to_os_string(), Vec::new()),
+@@ -315,6 +317,11 @@ pub fn go_environment(
+     if let Some(arm) = target.arm {
+         set("GOARM", arm.into());
+     }
++    if target.arch == "386" {
++        // The 32-bit build targets every Xeon E5, so SSE2 (Pentium 4) is the ceiling.
++        set("GO386", "sse2".into());
++        set("CGO_CFLAGS", "-march=pentium4 -msse2 -O2 -g".into());
++    }
+     // go holds its own code to GOAMD64=v1, but cgo's C compiler takes its distribution's default.
+     // `-O2 -g` is what go uses when the variable is unset.
+     if (target.os, target.arch) == ("linux", "amd64") {
+diff --git a/crates/tun/src/wintun.rs b/crates/tun/src/wintun.rs
+index 08ed990..d2822eb 100644
+--- a/crates/tun/src/wintun.rs
++++ b/crates/tun/src/wintun.rs
+@@ -8,11 +8,15 @@ use std::path::{Path, PathBuf};
+ const DLL: &[u8] = include_bytes!("../../../assets/wintun/amd64/wintun.dll");
+ #[cfg(target_arch = "aarch64")]
+ const DLL: &[u8] = include_bytes!("../../../assets/wintun/arm64/wintun.dll");
++#[cfg(target_arch = "x86")]
++const DLL: &[u8] = include_bytes!("../../../assets/wintun/x86/wintun.dll");
+ 
+ #[cfg(target_arch = "x86_64")]
+ const FILE: &str = "wintun-0.14.1-amd64.dll";
+ #[cfg(target_arch = "aarch64")]
+ const FILE: &str = "wintun-0.14.1-arm64.dll";
++#[cfg(target_arch = "x86")]
++const FILE: &str = "wintun-0.14.1-x86.dll";
+ 
+ pub(crate) fn install() -> io::Result<PathBuf> {
+     let dir = program_files()?.join("Concord");
+diff --git a/rust-toolchain.toml b/rust-toolchain.toml
+index 7e773e2..600fcbc 100644
+--- a/rust-toolchain.toml
++++ b/rust-toolchain.toml
+@@ -9,6 +9,7 @@ targets = [
+   "x86_64-linux-android",
+   "aarch64-pc-windows-msvc",
+   "x86_64-pc-windows-msvc",
++  "i686-pc-windows-msvc",
+   "aarch64-unknown-linux-gnu",
+   "x86_64-unknown-linux-gnu",
+ ]

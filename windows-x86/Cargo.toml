@@ -1,0 +1,30 @@
+[package]
+name = "flclash32"
+version = "0.9.7"
+edition = "2021"
+rust-version = "1.85"
+description = "Native Win32 shell for FlClash on 32-bit Windows (i686, SSE2 baseline)"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "FlClash32"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinInet",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
