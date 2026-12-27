@@ -1,0 +1,308 @@
+name: windows-x86-win7
+
+'on':
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NIGHTLY: nightly-2026-12-26
+  TARGET: i686-win7-windows-msvc
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
+  CARGO_TARGET_I686_WIN7_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=pentium4 -C target-feature=+crt-static
+  CFLAGS_i686_win7_windows_msvc: /arch:SSE2 /D_WIN32_WINNT=0x0601 /DWINVER=0x0601
+  CXXFLAGS_i686_win7_windows_msvc: /arch:SSE2 /D_WIN32_WINNT=0x0601 /DWINVER=0x0601
+  BINDGEN_EXTRA_CLANG_ARGS_i686_win7_windows_msvc: --target=i686-pc-windows-msvc -D_WIN32_WINNT=0x0601 -DWINVER=0x0601
+
+jobs:
+  windows-x86-win7:
+    name: Windows 7 x86 (32-bit)
+    runs-on: windows-2022
+    steps:
+      - name: Enable git long paths
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply the Concord i686 and Win7 patches
+        shell: bash
+        run: |
+          test -z "$(git -C concord rev-parse --show-prefix)"
+          for patch in ../patches/concord-i686.patch ../patches/concord-win7.patch; do
+            git -C concord apply --check "$patch"
+            git -C concord apply "$patch"
+          done
+          git -C concord status --short
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Fetch wintun x86
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne $env:WINTUN_SHA256) { throw "wintun zip sha256 $hash != $env:WINTUN_SHA256" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\wintun" -Force
+          New-Item -ItemType Directory -Force concord/assets/wintun/x86 | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\x86\wintun.dll" concord/assets/wintun/x86/wintun.dll
+          Get-Item concord/assets/wintun/x86/wintun.dll | Select-Object Name, Length
+
+      - name: Fetch and validate MetaCubeX geo data
+        shell: pwsh
+        run: |
+          python windows-x86/fetch_geo.py "$env:RUNNER_TEMP/geo"
+          if ($LASTEXITCODE -ne 0) { throw 'Geo data download or validation failed' }
+
+      - name: Prepare NASM and host libclang
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$llvm\libclang.dll")) { throw "Missing host libclang.dll in $llvm" }
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+          $llvm >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+
+      - name: Setup Rust nightly with rust-src
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:NIGHTLY --profile minimal --component rust-src
+          if ($LASTEXITCODE -ne 0) { throw 'Nightly or rust-src unavailable' }
+          "RUSTUP_TOOLCHAIN=$env:NIGHTLY" >> $env:GITHUB_ENV
+
+      - name: Check target and active toolchain inside Concord
+        working-directory: concord
+        shell: pwsh
+        run: |
+          $version = rustc --version
+          Write-Host $version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc (\d+\.\d+\.\d+)-nightly ' -or
+              [version]$Matches[1] -lt [version]'1.100.0') { throw 'Expected Rust nightly >= 1.100' }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'cargo unavailable' }
+          nasm -v
+          if ($LASTEXITCODE -ne 0) { throw 'NASM unavailable' }
+          $flags = $env:CARGO_TARGET_I686_WIN7_WINDOWS_MSVC_RUSTFLAGS -split '\s+'
+          $cfg = rustc --print cfg --target $env:TARGET @flags
+          if ($LASTEXITCODE -ne 0 -or $cfg -notcontains 'target_vendor="win7"' -or
+              $cfg -notcontains 'target_feature="crt-static"' -or $cfg -notcontains 'target_feature="sse2"') {
+            throw 'Unexpected Win7 target configuration'
+          }
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86-win7
+          cache-targets: false
+          workspaces: |
+            concord
+            services/helper
+            windows-x86
+
+      - name: Select BoringSSL's BCryptGenRandom backend for Win7
+        working-directory: concord
+        shell: python
+        run: |
+          import json, os, shutil, subprocess
+          from pathlib import Path
+
+          metadata = json.loads(subprocess.check_output([
+              'cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', os.environ['TARGET']
+          ]))
+          package, = (p for p in metadata['packages'] if p['name'] == 'boring-sys')
+          source = Path(package['manifest_path']).parent / 'deps/boringssl'
+          staged = Path(os.environ['RUNNER_TEMP']) / 'boringssl-win7'
+          shutil.copytree(source, staged)
+          rand = staged / 'crypto/rand/windows.cc'
+          text = rand.read_text(encoding='utf-8')
+          # Desktop BoringSSL resolves ProcessPrng at runtime and aborts if it is missing.
+          guard = (r'#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_APP) && ' + '\\' +
+                   '\n    !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)')
+          if package['version'] != '5.4.0' or text.count(guard) != 2 or 'BCryptGenRandom(' not in text:
+              raise SystemExit('Recheck the BoringSSL Win7 RNG selection against the locked source')
+          rand.write_text(text.replace(guard, '#if 1  // Win7: use BCryptGenRandom'), encoding='utf-8')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              print(f'BORING_BSSL_SOURCE_PATH_i686_win7_windows_msvc={staged}', file=env)
+
+      - name: Build Concord core (i686 Win7)
+        working-directory: concord
+        shell: pwsh
+        env:
+          GO: C:\nonexistent\go.exe
+        run: |
+          if ((Test-Path $env:GO) -or (Test-Path Env:CONCORD_DIST_RELEASE) -or
+              $env:CONCORD_TSNET_REQUIRED -eq '1' -or (Test-Path Env:CONCORD_TSNET_SHA256)) {
+            throw 'Win7 requires an optional, unconfigured tsnet build and a nonexistent GO path'
+          }
+          cargo rustc --release --locked -p concord-desktop --bin concord --target $env:TARGET `
+            -Z build-std -- -C 'link-arg=/SUBSYSTEM:CONSOLE,6.01'
+          if ($LASTEXITCODE -ne 0) { throw "Concord cargo build failed ($LASTEXITCODE)" }
+          $release = "target/$env:TARGET/release"
+          if (Get-ChildItem -LiteralPath $release -Recurse -File -Force -Filter concord_tsnet.dll) {
+            throw 'Unexpected tsnet DLL in Win7 target output'
+          }
+
+      - name: Build helper (i686 Win7)
+        shell: pwsh
+        env:
+          CORE_NAME: concord.exe
+          CORE_LIBRARY: ''
+        run: |
+          $env:CORE_SHA256 = (Get-FileHash -Algorithm SHA256 "concord/target/$env:TARGET/release/concord.exe").Hash.ToLowerInvariant()
+          cargo rustc --release --locked --manifest-path services/helper/Cargo.toml --bin helper `
+            --target $env:TARGET -Z 'build-std=std,panic_abort' --features windows-service `
+            -- -C 'link-arg=/SUBSYSTEM:CONSOLE,6.01'
+          if ($LASTEXITCODE -ne 0) { throw "helper cargo build failed ($LASTEXITCODE)" }
+
+      - name: Build FlClash32 shell (i686 Win7)
+        shell: pwsh
+        run: |
+          cargo rustc --release --manifest-path windows-x86/Cargo.toml --bin FlClash32 `
+            --target $env:TARGET -Z 'build-std=std,panic_abort' -- -C 'link-arg=/SUBSYSTEM:WINDOWS,6.01'
+          if ($LASTEXITCODE -ne 0) { throw "shell cargo build failed ($LASTEXITCODE)" }
+
+      - name: Assemble dist
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path pubspec.yaml -Pattern '^version: ([0-9]+\.[0-9]+\.[0-9]+)').Matches[0].Groups[1].Value
+          $out = "dist/FlClash32"
+          if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "windows-x86/target/$env:TARGET/release/FlClash32.exe" $out
+          Copy-Item "concord/target/$env:TARGET/release/concord.exe" $out
+          Copy-Item "services/helper/target/$env:TARGET/release/helper.exe" $out
+          Copy-Item concord/assets/ca-certificates.crt $out
+          foreach ($name in 'geoip.metadb', 'GeoSite.dat', 'ASN.mmdb', 'GEO-DATA.txt') {
+            $source = "$env:RUNNER_TEMP/geo/$name"
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing geo file: $name" }
+            Copy-Item -LiteralPath $source -Destination $out
+          }
+          Copy-Item concord/assets/wintun/LICENSE.txt "$out/wintun-LICENSE.txt"
+          Copy-Item windows-x86/WIN7.md "$out/README.md"
+          Copy-Item LICENSE "$out/LICENSE"
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-ChildItem $out | Select-Object Name, Length
+
+      - name: Verify PE32 i386 and Windows 7 imports
+        shell: python
+        run: |
+          import os, re, struct, subprocess
+          from pathlib import Path
+
+          root = Path('dist/FlClash32')
+          for name in ('geoip.metadb', 'GeoSite.dat', 'ASN.mmdb', 'GEO-DATA.txt'):
+              if not (root / name).is_file() or not (root / name).stat().st_size:
+                  raise SystemExit(f'Missing or empty packaged geo file: {name}')
+          expected = {'flclash32.exe': 2, 'concord.exe': 3, 'helper.exe': 3}
+          binaries = {p.relative_to(root).as_posix().lower(): p for p in root.rglob('*')
+                      if p.is_file() and p.suffix.lower() in ('.exe', '.dll')}
+          if binaries.keys() != expected.keys():
+              raise SystemExit(f'Expected only the three EXEs (no tsnet or CRT DLLs), found {list(binaries)}')
+
+          vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+          paths = subprocess.check_output([
+              vswhere, '-utf8', '-latest', '-products', '*', '-requires',
+              'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-find',
+              r'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe'
+          ], encoding='utf-8-sig').splitlines()
+          if not paths:
+              raise SystemExit('No dumpbin in the Visual Studio C++ toolset')
+          dumpbin = max(map(Path, paths), key=lambda p: tuple(map(int, p.parents[3].name.split('.'))))
+          print(f'Using {dumpbin}')
+
+          banned_dll = re.compile(
+              r'(?:bcryptprimitives|combase|concord_tsnet|ucrtbased?|msvcrtd?|'
+              r'(?:vcruntime|msvcp|msvcr|concrt|vcomp|vccorlib)\d+[a-z0-9_]*|'
+              r'api-ms-win-crt-.+|api-ms-win-core-winrt-.+|'
+              r'api-ms-win-core-(?:libraryloader|synch)-(?!l1-1-0\.)l\d+-\d+-\d+)\.dll', re.I)
+          banned_symbols = {
+              'ProcessPrng', 'WaitOnAddress', 'WakeByAddressSingle', 'WakeByAddressAll',
+              'GetSystemTimePreciseAsFileTime', 'SetThreadDescription', 'GetThreadDescription',
+              'CreateFile2', 'GetOverlappedResultEx', 'VirtualAlloc2', 'MapViewOfFile3',
+              'PrefetchVirtualMemory', 'GetCurrentPackageId', 'GetPackageFamilyName',
+              'IsWow64Process2', 'SetProcessMitigationPolicy', 'GetCurrentThreadStackLimits',
+              'AddDllDirectory', 'RemoveDllDirectory', 'SetDefaultDllDirectories',
+          }
+
+          def check_pe(path, subsystem):
+              data = path.read_bytes()
+              if len(data) < 64 or data[:2] != b'MZ':
+                  raise SystemExit(f'{path}: missing DOS header')
+              pe, = struct.unpack_from('<I', data, 0x3c)
+              opt = pe + 24
+              if pe < 64 or opt > len(data) or data[pe:pe+4] != b'PE\0\0':
+                  raise SystemExit(f'{path}: missing PE header')
+              machine, = struct.unpack_from('<H', data, pe + 4)
+              size, = struct.unpack_from('<H', data, pe + 20)
+              if size < 70 or opt + size > len(data):
+                  raise SystemExit(f'{path}: truncated optional header')
+              magic, = struct.unpack_from('<H', data, opt)
+              version = struct.unpack_from('<HH', data, opt + 48)
+              kind, = struct.unpack_from('<H', data, opt + 68)
+              print(f'{path}: machine={machine:#x} magic={magic:#x} subsystem={kind} version={version}')
+              if (machine, magic) != (0x14c, 0x10b) or version > (6, 1):
+                  raise SystemExit(f'{path}: expected PE32 i386, subsystem version <= 6.1')
+              if subsystem is not None and kind != subsystem:
+                  raise SystemExit(f'{path}: expected subsystem {subsystem}, got {kind}')
+
+          def check_imports(path):
+              output = subprocess.check_output([dumpbin, '/nologo', '/imports', path],
+                                               encoding='ascii', errors='replace')
+              print(output)
+              dll = None
+              named = 0
+              for line in output.splitlines():
+                  field = line.strip()
+                  if re.fullmatch(r'[\w.-]+\.dll', field, re.I):
+                      dll = field
+                      if banned_dll.fullmatch(dll):
+                          raise SystemExit(f'{path}: forbidden DLL import {dll}')
+                  elif dll and (entry := re.fullmatch(r'(?:[0-9a-fA-F]+\s+)+([\w@$?]+)', field)):
+                      named += 1
+                      if entry[1] in banned_symbols:
+                          raise SystemExit(f'{path}: forbidden import {dll}!{entry[1]}')
+              if not named:
+                  raise SystemExit(f'{path}: no named imports recognized in dumpbin output')
+
+          wintun = Path('concord/assets/wintun/x86/wintun.dll')
+          for path in [*binaries.values(), wintun]:
+              check_pe(path, expected.get(path.name.lower()))
+              check_imports(path)
+
+      - name: Zip
+        id: zip
+        shell: pwsh
+        run: |
+          $zip = "dist/FlClash-$env:VERSION-windows-x86-win7-portable.zip"
+          Compress-Archive -Path dist/FlClash32 -DestinationPath $zip -Force
+          Get-Item $zip | Select-Object Name, Length
+          (Get-FileHash -Algorithm SHA256 $zip).Hash
+          "path=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-windows-x86-win7
+          path: ${{ steps.zip.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
