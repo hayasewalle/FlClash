@@ -64,3 +64,36 @@ index 9536b5c..27f9ce0 100644
          let mut causes = Vec::new();
          let elevated = concord_platform::is_setuid_elevated();
          let loaded = candidates(elevated).into_iter().find_map(|path| {
+diff --git a/crates/tun/Cargo.toml b/crates/tun/Cargo.toml
+index 79adb55..0a67178 100644
+--- a/crates/tun/Cargo.toml
++++ b/crates/tun/Cargo.toml
+@@ -44,7 +44,6 @@ windows-sys = { workspace = true, features = [
+     "Win32_NetworkManagement_WindowsFilteringPlatform",
+     "Win32_Networking_WinSock",
+     "Win32_Security",
+-    "Win32_System_Com",
+     "Win32_System_Rpc",
+     "Win32_UI_Shell",
+ ] }
+diff --git a/crates/tun/src/wintun.rs b/crates/tun/src/wintun.rs
+index d2822eb..aa2b208 100644
+--- a/crates/tun/src/wintun.rs
++++ b/crates/tun/src/wintun.rs
+@@ -46,11 +46,15 @@ fn program_files() -> io::Result<PathBuf> {
+     use std::ffi::OsString;
+     use std::os::windows::ffi::OsStringExt;
+ 
+-    use windows_sys::Win32::System::Com::CoTaskMemFree;
+     use windows_sys::Win32::UI::Shell::{
+         FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+     };
+ 
++    #[link(name = "ole32")]
++    unsafe extern "system" {
++        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
++    }
++
+     let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+     // SAFETY: the folder id is a static GUID, the token is null for the current user, and `raw`
+     // is a valid out-pointer the call fills with a CoTaskMem string or leaves null.

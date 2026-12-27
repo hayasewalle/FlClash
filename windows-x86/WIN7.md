@@ -85,6 +85,10 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
   [search flags](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)
   require KB2533623. Ordinals, dynamic lookups, API arguments and instruction
   paths still need runtime checks.
+- `windows-sys` 0.61 imports `CoTaskMemFree` from `combase.dll` (Win8+),
+  so the Win7 patch links it from `ole32.dll` instead; on a real Win7 SP1
+  x86 machine, start TUN with the default Wintun path and verify that
+  `program_files()` resolves Program Files and frees the returned buffer.
 
 ### Acceptance still required
 
