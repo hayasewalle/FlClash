@@ -73,6 +73,12 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\x86\wintun.dll" concord/assets/wintun/x86/wintun.dll
           Get-Item concord/assets/wintun/x86/wintun.dll | Select-Object Name, Length
 
+      - name: Fetch and validate MetaCubeX geo data
+        shell: pwsh
+        run: |
+          python windows-x86/fetch_geo.py "$env:RUNNER_TEMP/geo"
+          if ($LASTEXITCODE -ne 0) { throw 'Geo data download or validation failed' }
+
       # BoringSSL's x86 assembly needs NASM; bindgen needs libclang.
       - name: Install NASM
         shell: bash
@@ -188,6 +194,11 @@ jobs:
             Write-Warning "concord_tsnet.dll not produced; package ships without Tailscale"
           }
           Copy-Item concord/assets/ca-certificates.crt $out
+          foreach ($name in 'geoip.metadb', 'GeoSite.dat', 'ASN.mmdb', 'GEO-DATA.txt') {
+            $source = "$env:RUNNER_TEMP/geo/$name"
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing geo file: $name" }
+            Copy-Item -LiteralPath $source -Destination $out
+          }
           Copy-Item concord/assets/wintun/LICENSE.txt "$out/wintun-LICENSE.txt"
           Copy-Item README_X86.md "$out/README.md"
           Copy-Item LICENSE "$out/LICENSE"
@@ -205,11 +216,16 @@ jobs:
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           Get-ChildItem $out | Select-Object Name, Length
 
-      # Every shipped exe/dll must be PE32 i386 (Machine 0x14c, magic 0x10b):
-      # a stray x64 binary would not even start on the target machines.
+      # Only audit EXEs and DLLs as PE32 i386; a stray x64 binary cannot load on 32-bit Windows.
       - name: Verify PE32 i386
         shell: pwsh
         run: |
+          foreach ($name in 'geoip.metadb', 'GeoSite.dat', 'ASN.mmdb', 'GEO-DATA.txt') {
+            $path = "dist/FlClash32/$name"
+            if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+              throw "Missing or empty packaged geo file: $name"
+            }
+          }
           $files = @(Get-ChildItem dist/FlClash32 -Include *.exe, *.dll -Recurse -File)
           foreach ($name in 'FlClash32.exe', 'concord.exe', 'helper.exe') {
             if ($files.Name -notcontains $name) { throw "Missing packaged binary $name" }
