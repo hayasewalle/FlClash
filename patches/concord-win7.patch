@@ -77,23 +77,60 @@ index 79adb55..0a67178 100644
      "Win32_UI_Shell",
  ] }
 diff --git a/crates/tun/src/wintun.rs b/crates/tun/src/wintun.rs
-index d2822eb..aa2b208 100644
+index d2822eb..50e127a 100644
 --- a/crates/tun/src/wintun.rs
 +++ b/crates/tun/src/wintun.rs
-@@ -46,11 +46,15 @@ fn program_files() -> io::Result<PathBuf> {
+@@ -41,40 +41,28 @@ fn holds_dll(path: &Path) -> bool {
+ }
+ 
+ /// `%ProgramFiles%` comes from the environment, which the unelevated user sets.
+-#[allow(unsafe_code, reason = "SHGetKnownFolderPath is a C API")]
++#[allow(unsafe_code, reason = "SHGetFolderPathW is a C API")]
+ fn program_files() -> io::Result<PathBuf> {
      use std::ffi::OsString;
      use std::os::windows::ffi::OsStringExt;
  
 -    use windows_sys::Win32::System::Com::CoTaskMemFree;
-     use windows_sys::Win32::UI::Shell::{
-         FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-     };
+-    use windows_sys::Win32::UI::Shell::{
+-        FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+-    };
++    use windows_sys::Win32::UI::Shell::{CSIDL_PROGRAM_FILES, SHGetFolderPathW};
  
-+    #[link(name = "ole32")]
-+    unsafe extern "system" {
-+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+-    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+-    // SAFETY: the folder id is a static GUID, the token is null for the current user, and `raw`
+-    // is a valid out-pointer the call fills with a CoTaskMem string or leaves null.
++    let mut buf = [0u16; 260];
++    // SAFETY: both handles may be null and `buf` holds MAX_PATH writable UTF-16 units.
+     let result = unsafe {
+-        SHGetKnownFolderPath(
+-            &FOLDERID_ProgramFiles,
+-            KF_FLAG_DEFAULT as u32,
++        SHGetFolderPathW(
++            std::ptr::null_mut(),
++            CSIDL_PROGRAM_FILES as i32,
+             std::ptr::null_mut(),
+-            &mut raw,
++            0,
++            buf.as_mut_ptr(),
+         )
+     };
+-    let path = if result >= 0 && !raw.is_null() {
+-        // SAFETY: on success `raw` is a NUL-terminated wide string that stays allocated until
+-        // `CoTaskMemFree` below, so reading up to its NUL and borrowing that span is in bounds.
+-        let wide = unsafe {
+-            let len = (0..).take_while(|&at| *raw.add(at) != 0).count();
+-            std::slice::from_raw_parts(raw, len)
+-        };
+-        Ok(PathBuf::from(OsString::from_wide(wide)))
++    if result >= 0 {
++        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
++        Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
+     } else {
+         Err(io::Error::from_raw_os_error(result))
+-    };
+-    // SAFETY: `raw` is null or the string `SHGetKnownFolderPath` allocated, freed once, after
+-    // `wide` was copied into an owned path.
+-    unsafe { CoTaskMemFree(raw.cast()) };
+-    path
 +    }
-+
-     let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
-     // SAFETY: the folder id is a static GUID, the token is null for the current user, and `raw`
-     // is a valid out-pointer the call fills with a CoTaskMem string or leaves null.
+ }

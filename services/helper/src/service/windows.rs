@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
-use windows_sys::core::{GUID, PWSTR};
 use windows_sys::Win32::Foundation::{
     LocalFree, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_NO_SECURITY_ON_OBJECT,
     ERROR_SUCCESS,
@@ -33,10 +32,7 @@ use windows_sys::Win32::Security::{
     GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::UI::Shell::{
-    FOLDERID_ProgramFiles, FOLDERID_System, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
-};
+use windows_sys::Win32::UI::Shell::{CSIDL_PROGRAM_FILES, CSIDL_SYSTEM, SHGetFolderPathW};
 
 use windows_service::{
     define_windows_service,
@@ -285,7 +281,7 @@ fn helper_file_name() -> String {
 }
 
 fn netsh_path() -> Result<PathBuf, IoError> {
-    Ok(known_folder(&FOLDERID_System)?.join("netsh.exe"))
+    Ok(known_folder(CSIDL_SYSTEM as i32)?.join("netsh.exe"))
 }
 
 fn netsh_command(arguments: &[OsString]) -> Result<Command, IoError> {
@@ -307,25 +303,19 @@ fn netsh(arguments: &[OsString]) -> std::io::Result<()> {
 }
 
 fn installed_dir() -> Result<PathBuf, IoError> {
-    Ok(known_folder(&FOLDERID_ProgramFiles)?.join(SERVICE_NAME))
+    Ok(known_folder(CSIDL_PROGRAM_FILES as i32)?.join(SERVICE_NAME))
 }
 
-fn known_folder(id: &GUID) -> Result<PathBuf, IoError> {
-    let mut raw: PWSTR = null_mut();
-    // SAFETY: the folder id is static and `raw` is a valid out-pointer. A string it receives is
-    // NUL-terminated, read within its bounds, and freed once, after it is copied into a path.
-    let status = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut raw) };
-    let folder = if status >= 0 && !raw.is_null() {
-        let wide = unsafe {
-            let len = (0..).take_while(|&at| *raw.add(at) != 0).count();
-            std::slice::from_raw_parts(raw, len)
-        };
-        Ok(PathBuf::from(OsString::from_wide(wide)))
+fn known_folder(csidl: i32) -> Result<PathBuf, IoError> {
+    let mut buf = [0u16; 260];
+    // SAFETY: both handles may be null and `buf` holds MAX_PATH writable UTF-16 units.
+    let status = unsafe { SHGetFolderPathW(null_mut(), csidl, null_mut(), 0, buf.as_mut_ptr()) };
+    if status >= 0 {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
     } else {
         Err(IoError::from_raw_os_error(status))
-    };
-    unsafe { CoTaskMemFree(raw.cast()) };
-    folder
+    }
 }
 
 fn verify_install_dir(executable_path: &Path, owner_sid: &str) -> Result<()> {
