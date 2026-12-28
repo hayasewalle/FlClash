@@ -3,6 +3,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(any(windows, test))]
+mod controller_http;
+#[cfg(any(windows, test))]
 mod protocol;
 
 #[cfg(not(windows))]
@@ -21,6 +23,7 @@ mod app {
     mod controller;
     mod sciter;
 
+    use crate::controller_http::CONTROLLER;
     use crate::protocol::MODES;
     use controller::controller_mode;
     use std::cell::RefCell;
@@ -40,14 +43,12 @@ mod app {
     };
     use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow, DEFAULT_GUI_FONT};
     use windows_sys::Win32::Networking::WinInet::{
-        HttpOpenRequestW, HttpQueryInfoW, HttpSendRequestW, InternetCloseHandle, InternetConnectW,
-        InternetOpenUrlW, InternetOpenW, InternetReadFile, InternetSetOptionW,
-        HTTP_QUERY_FLAG_NUMBER, HTTP_QUERY_STATUS_CODE, INTERNET_FLAG_NO_AUTH,
-        INTERNET_FLAG_NO_AUTO_REDIRECT, INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_NO_COOKIES,
-        INTERNET_FLAG_NO_UI, INTERNET_FLAG_RELOAD, INTERNET_OPEN_TYPE_DIRECT,
+        HttpQueryInfoW, InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
+        InternetSetOptionW, HTTP_QUERY_FLAG_NUMBER, HTTP_QUERY_STATUS_CODE,
+        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_NO_UI, INTERNET_FLAG_RELOAD,
         INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT, INTERNET_OPTION_HTTP_DECODING,
         INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SEND_TIMEOUT,
-        INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_SERVICE_HTTP,
+        INTERNET_OPTION_SETTINGS_CHANGED,
     };
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -66,7 +67,6 @@ mod app {
     };
 
     const MIXED_PORT: u16 = 7890;
-    const CONTROLLER: &str = "127.0.0.1:9090";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     // Window styles and messages, spelled out so the feature list stays small.
@@ -1174,17 +1174,6 @@ mod app {
         refresh(false);
     }
 
-    fn controller_http_error(status: u32) -> String {
-        let reason = match status {
-            401 | 403 => "鉴权被拒绝",
-            404 => "找不到接口、代理组或节点",
-            504 => "测速超时",
-            503 => "服务暂不可用，配置可能尚未应用",
-            _ => "请求失败",
-        };
-        format!("{reason}（HTTP {status}）")
-    }
-
     fn controller_state(
         previous: Option<usize>,
         result: Result<usize, String>,
@@ -1331,7 +1320,7 @@ mod app {
     #[cfg(test)]
     mod tests {
         use super::{
-            base64_decode, controller_http_error, controller_state, geo_candidate, mode_status,
+            base64_decode, controller_state, geo_candidate, mode_status,
             rewrite_runtime, seed_geo, subscription_content,
         };
         use std::fs;
@@ -1388,15 +1377,6 @@ mod app {
             let (mode, error) = controller_state(mode, Err("请求已中断".into()));
             assert_eq!(mode_status(mode, error.as_deref()), "模式 规则（控制器：请求已中断）");
             assert_eq!(controller_state(mode, Ok(1)), (Some(1), None));
-        }
-
-        #[test]
-        fn controller_http_errors_explain_status_codes() {
-            for status in [401, 403] {
-                assert!(controller_http_error(status).contains("鉴权"));
-            }
-            assert!(controller_http_error(503).contains("配置可能尚未应用"));
-            assert!(controller_http_error(502).contains("HTTP 502"));
         }
 
         #[test]

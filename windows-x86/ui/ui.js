@@ -249,7 +249,7 @@ function renderGroups() {
   const dashboard = page === 'dashboard';
   const list = el(dashboard ? 'summary' : 'groups');
   list.textContent = '';
-  text('groupCount', groupsBusy ? '正在读取代理组…' : `${groups.length} 个代理组`);
+  text('groupCount', groupsBusy ? '正在读取代理组…' : groupError ? '代理组读取失败' : `${groups.length} 个代理组`);
   el('reloadGroups').disabled = !state.pid || groupsBusy || !!selecting;
   if (!state.pid || !groups.length) {
     add(list, 'div', 'empty', !state.pid ? offline() : groupsBusy ? '加载中…' : groupError || '此配置没有可见代理组');

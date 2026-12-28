@@ -56,7 +56,7 @@ function connected() {
 test('rejected and failed group requests leave prior measurements intact and allow retry', () => {
   const {ctx, group, delays, notices} = connected();
   const busy = '已有请求正在处理，请稍后再试';
-  const failed = '服务暂不可用（HTTP 503）：upstream HTTP 504';
+  const failed = '/group/choice/delay?timeout=5000：服务暂不可用（HTTP 503）：upstream HTTP 504';
   ctx.call = () => { throw new Error(busy); };
   ctx.probe(group);
   ctx.request = (_, args, done) => done(null, failed);
@@ -71,7 +71,7 @@ test('rejected and failed group requests leave prior measurements intact and all
 
 test('a group HTTP 504 marks every member as timed out', () => {
   const {ctx, group, delays} = connected();
-  ctx.request = (_, args, done) => done(null, '测速超时（HTTP 504）：all failed');
+  ctx.request = (_, args, done) => done(null, '/group/choice/delay?timeout=5000：测速超时（HTTP 504）：all failed');
   ctx.probe(group);
   assert.deepEqual([...delays.values()], [null, null]);
   assert.equal(vm.runInContext('testing.size + testingGroups.size', ctx), 0);
@@ -79,15 +79,42 @@ test('a group HTTP 504 marks every member as timed out', () => {
 
 test('single probes report connection errors but show HTTP 504 only on the badge', () => {
   const {ctx, group, delays, notices} = connected();
-  const failed = '连接失败';
+  const failed = '/proxies/A/delay?timeout=5000：请求控制器超时，请稍后重试';
   ctx.request = (_, args, done) => done(null, failed);
   ctx.probe(group, 'A');
   assert.equal(delays.get('A'), 15);
-  ctx.request = (_, args, done) => done(null, '测速超时（HTTP 504）');
+  ctx.request = (_, args, done) => done(null, '/proxies/A/delay?timeout=5000：测速超时（HTTP 504）');
   ctx.probe(group, 'A');
   assert.deepEqual([...delays.values()], [null, 23]);
   assert.deepEqual(notices, [failed]);
   assert.equal(vm.runInContext('testing.size', ctx), 0);
+});
+
+test('a failed first group load is not an empty result while both feeds are live', () => {
+  const ctx = ui();
+  const elements = {groupCount:{}, reloadGroups:{}, groups:{appendChild(item) { this.item = item; }}};
+  ctx.document.getElementById = id => elements[id];
+  ctx.document.createElement = () => ({});
+  ctx.renderStatus = () => {};
+  const error = '/group：请求控制器超时，请稍后重试';
+  const events = [[], [{id:1, error}], [{id:2, data:[]}]];
+  ctx.call = method => {
+    if (method === 'poll') {
+      return {pid:42, running:true, traffic:{up:1, down:2}, memory:{inuse:3}, events:events.shift()};
+    }
+    assert.equal(method, 'groups');
+  };
+  vm.runInContext('page = "proxies"', ctx);
+  ctx.poll();
+  assert.equal(elements.reloadGroups.disabled, true);
+  ctx.poll();
+  assert.equal(elements.groupCount.textContent, '代理组读取失败');
+  assert.equal(elements.groups.item.textContent, error);
+  assert.equal(elements.reloadGroups.disabled, false);
+  ctx.loadGroups();
+  ctx.poll();
+  assert.equal(elements.groupCount.textContent, '0 个代理组');
+  assert.equal(elements.groups.item.textContent, '此配置没有可见代理组');
 });
 
 test('failed group refresh keeps the list and does not request histories', () => {

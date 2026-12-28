@@ -4,10 +4,10 @@ use std::fmt::Write;
 pub const MODES: [&str; 3] = ["rule", "global", "direct"];
 pub const DELAY_MS: i16 = 5000;
 
-pub fn parse_mode(bytes: &[u8]) -> Option<usize> {
-    let data: Value = serde_json::from_slice(bytes).ok()?;
-    let mode = data.get("mode")?.as_str()?;
+pub fn parse_mode(data: Value) -> Result<usize, String> {
+    let mode = data["mode"].as_str().unwrap_or_default();
     MODES.iter().position(|item| mode.eq_ignore_ascii_case(item))
+        .ok_or_else(|| "控制器没有返回已知的 mode".into())
 }
 
 pub fn segment(name: &str) -> String {
@@ -68,7 +68,7 @@ pub fn histories(data: Value) -> Result<Value, String> {
 }
 
 pub fn frame(bytes: &[u8], keys: &[&str]) -> Result<Value, String> {
-    let data: Value = serde_json::from_slice(bytes).map_err(|_| "无效的控制器数据帧")?;
+    let data: Value = serde_json::from_slice(bytes).map_err(|_| "控制器数据帧不是有效的 JSON")?;
     let mut fields = serde_json::Map::new();
     for &key in keys {
         fields.insert(key.into(), data[key].as_u64().ok_or("数据帧缺少计数器")?.into());
@@ -89,10 +89,10 @@ mod tests {
 
     #[test]
     fn mode_is_a_top_level_string() {
-        assert_eq!(parse_mode(br#"{"nested":{"mode":"direct"},"mode":"Global"}"#), Some(1));
-        assert_eq!(parse_mode(br#"{"mode":"unknown","other":"direct"}"#), None);
-        assert_eq!(parse_mode(br#"{"mode":true}"#), None);
-        assert_eq!(parse_mode(br#"{"mode":"rule""#), None);
+        assert_eq!(parse_mode(json!({"nested":{"mode":"direct"},"mode":"Global"})), Ok(1));
+        assert!(parse_mode(json!({"mode":"unknown","other":"direct"})).is_err());
+        assert!(parse_mode(json!({"mode":true})).is_err());
+        assert!(parse_mode(json!({"nested":{"mode":"rule"}})).is_err());
     }
 
     #[test]
