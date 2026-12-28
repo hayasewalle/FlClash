@@ -157,6 +157,9 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
         run: cargo build --release --manifest-path windows-x86/Cargo.toml --target ${{ env.TARGET }}
 
+      - name: Test proxy UI logic
+        run: node --test windows-x86/ui.test.js
+
       - name: Assemble dist
         shell: pwsh
         run: |
@@ -168,6 +171,8 @@ jobs:
           $out = "dist/FlClash32"
           if (Test-Path $out) { Remove-Item -Recurse -Force $out }
           New-Item -ItemType Directory -Force $out | Out-Null
+          python windows-x86/fetch_sciter.py $out
+          if ($LASTEXITCODE -ne 0) { throw 'Sciter download or SHA-256 check failed' }
           Copy-Item "windows-x86/target/$env:TARGET/release/FlClash32.exe" $out
           Copy-Item "concord/target/$env:TARGET/release/concord.exe" $out
           Copy-Item "services/helper/target/$env:TARGET/release/helper.exe" $out
@@ -227,7 +232,7 @@ jobs:
             }
           }
           $files = @(Get-ChildItem dist/FlClash32 -Include *.exe, *.dll -Recurse -File)
-          foreach ($name in 'FlClash32.exe', 'concord.exe', 'helper.exe') {
+          foreach ($name in 'FlClash32.exe', 'concord.exe', 'helper.exe', 'sciter.dll') {
             if ($files.Name -notcontains $name) { throw "Missing packaged binary $name" }
           }
           $files += Get-Item -LiteralPath concord/assets/wintun/x86/wintun.dll
@@ -243,6 +248,9 @@ jobs:
             Write-Host ("{0}: machine=0x{1:x4} magic=0x{2:x4}" -f $file.Name, $machine, $magic)
             if ($machine -ne 0x14c -or $magic -ne 0x10b) { throw "Not PE32 i386: $($file.Name)" }
           }
+
+      - name: Verify Sciter PE32, subsystem and Windows 7 imports
+        run: python windows-x86/verify_win7.py --sciter-only
 
       - name: Zip
         id: zip
