@@ -88,6 +88,13 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
   [search flags](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)
   require KB2533623. Ordinals, dynamic lookups, API arguments and instruction
   paths still need runtime checks.
+- Vendored mio statically imported the ntdll wait-completion-packet calls
+  (`NtCreateWaitCompletionPacket` and friends, Windows 8+); the denylist
+  missed ntdll symbols, the gate passed, and `concord.exe` failed to load
+  on Win7 with `STATUS_ENTRYPOINT_NOT_FOUND`. The Win7 patch resolves them
+  at runtime instead: absent, the high-resolution timer disables itself
+  and `HandleWait` (TUN read waits) blocks a thread on the handle and
+  posts the completion packet itself. The denylist now names all three.
 - `windows-sys` 0.61 imports `CoTaskMemFree` from `combase.dll` (Win8+),
   so the Win7 patch links it from `ole32.dll` instead; on a real Win7 SP1
   x86 machine, start TUN with the default Wintun path and verify that

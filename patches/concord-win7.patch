@@ -134,3 +134,357 @@ index d2822eb..50e127a 100644
 -    path
 +    }
  }
+diff --git a/vendor/mio/src/sys/windows/handle_wait.rs b/vendor/mio/src/sys/windows/handle_wait.rs
+index 1cec9ea..efc5e70 100644
+--- a/vendor/mio/src/sys/windows/handle_wait.rs
++++ b/vendor/mio/src/sys/windows/handle_wait.rs
+@@ -1,15 +1,21 @@
+ //! Concord: a Windows waitable handle as an event source, through a wait completion packet as in
+-//! sing-tun (`95b95fdbf4fc` `stack_go_io_windows.go:120-139`).
++//! sing-tun (`95b95fdbf4fc` `stack_go_io_windows.go:120-139`). Win7 has no wait completion
++//! packets (Windows 8+), so there a thread waits on the handle and posts the same packet itself.
+ 
+ use std::io;
+ use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+ use std::ptr::{null, null_mut};
+ use std::sync::{Arc, Mutex};
++use std::thread::JoinHandle;
+ 
+ use windows_sys::Win32::Foundation::{
+-    GENERIC_ALL, HANDLE, NTSTATUS, RtlNtStatusToDosError, STATUS_SUCCESS,
++    DuplicateHandle, DUPLICATE_SAME_ACCESS, GENERIC_ALL, HANDLE, NTSTATUS,
++    RtlNtStatusToDosError, STATUS_SUCCESS, WAIT_OBJECT_0,
++};
++use windows_sys::Win32::System::IO::{PostQueuedCompletionStatus, OVERLAPPED, OVERLAPPED_ENTRY};
++use windows_sys::Win32::System::Threading::{
++    CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects,
+ };
+-use windows_sys::Win32::System::IO::OVERLAPPED_ENTRY;
+ 
+ use super::hires_timer::{
+     NtAssociateWaitCompletionPacket, NtCancelWaitCompletionPacket, NtCreateWaitCompletionPacket,
+@@ -19,6 +25,8 @@ use super::overlapped::CALLBACK_KEY;
+ use super::{Event, Overlapped};
+ use crate::{Interest, Registry, Token, event};
+ 
++const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BB_u32 as NTSTATUS;
++
+ /// Each [`arm`](HandleWait::arm) yields at most one readable event.
+ #[derive(Debug)]
+ pub struct HandleWait {
+@@ -30,7 +38,8 @@ pub struct HandleWait {
+ #[repr(C)]
+ struct Wait {
+     overlapped: Overlapped,
+-    packet: OwnedHandle,
++    /// `None` before Windows 8: `arm` then waits on a thread (see `Fallback`).
++    packet: Option<OwnedHandle>,
+     state: Mutex<State>,
+ }
+ 
+@@ -39,6 +48,14 @@ struct State {
+     registered: Option<(Arc<CompletionPort>, Token)>,
+     /// An outstanding association owns a strong reference, which `signaled` or `cancel` releases.
+     armed: bool,
++    fallback: Option<Fallback>,
++}
++
++/// The Win7 wait: a thread blocked on the target (or `cancel`), posting to the port itself.
++#[derive(Debug)]
++struct Fallback {
++    cancel: OwnedHandle,
++    thread: JoinHandle<()>,
+ }
+ 
+ impl HandleWait {
+@@ -46,9 +63,15 @@ impl HandleWait {
+     pub fn new() -> io::Result<HandleWait> {
+         let mut packet: HANDLE = null_mut();
+         // SAFETY: `packet` is a writable HANDLE, and null attributes ask for an unnamed object.
+-        check(unsafe { NtCreateWaitCompletionPacket(&mut packet, GENERIC_ALL, null()) })?;
+-        // SAFETY: the call succeeded, so `packet` is an open handle that nothing else owns.
+-        let packet = unsafe { OwnedHandle::from_raw_handle(packet as _) };
++        let status = unsafe { NtCreateWaitCompletionPacket(&mut packet, GENERIC_ALL, null()) };
++        let packet = match status {
++            STATUS_SUCCESS => {
++                // SAFETY: the call succeeded, so `packet` is an open handle nothing else owns.
++                Some(unsafe { OwnedHandle::from_raw_handle(packet as _) })
++            }
++            STATUS_NOT_SUPPORTED => None,
++            other => return Err(check(other).unwrap_err()),
++        };
+         Ok(HandleWait {
+             wait: Arc::new(Wait {
+                 overlapped: Overlapped::new(signaled),
+@@ -56,6 +79,7 @@ impl HandleWait {
+                 state: Mutex::new(State {
+                     registered: None,
+                     armed: false,
++                    fallback: None,
+                 }),
+             }),
+         })
+@@ -71,6 +95,9 @@ impl HandleWait {
+         if state.armed {
+             return Ok(false);
+         }
++        if self.wait.packet.is_none() {
++            return self.arm_fallback(&mut state, port, target);
++        }
+         let context = Arc::into_raw(Arc::clone(&self.wait));
+         let mut signaled = 0u8;
+         // SAFETY: the packet, the port (held by `state`) and the borrowed target are open for the
+@@ -78,7 +105,7 @@ impl HandleWait {
+         // cancelled because it owns a reference.
+         let status = unsafe {
+             NtAssociateWaitCompletionPacket(
+-                self.wait.packet.as_raw_handle() as HANDLE,
++                self.wait.packet.as_ref().unwrap().as_raw_handle() as HANDLE,
+                 port,
+                 target.as_raw_handle() as HANDLE,
+                 CALLBACK_KEY as *const _,
+@@ -97,6 +124,85 @@ impl HandleWait {
+         // As sing-tun (`:150-154`); a packet that cannot be taken back is waited for.
+         Ok(signaled != 0 && self.wait.cancel(&mut state))
+     }
++
++    /// Win7: duplicate `target`, block a thread on it, and post the packet `signaled` expects.
++    /// Always `false`: an already-signaled target posts at once and the event follows.
++    fn arm_fallback(
++        &self,
++        state: &mut State,
++        port: HANDLE,
++        target: BorrowedHandle<'_>,
++    ) -> io::Result<bool> {
++        let target = duplicate(target.as_raw_handle() as HANDLE)?;
++        // SAFETY: null attributes and name make an unnamed manual-reset event, initially clear.
++        let cancel = unsafe { CreateEventW(null(), 1, 0, null()) };
++        if cancel.is_null() {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: the call succeeded, so `cancel` is an open handle nothing else owns.
++        let cancel = unsafe { OwnedHandle::from_raw_handle(cancel as _) };
++        let cancel_wait = duplicate(cancel.as_raw_handle() as HANDLE)?;
++        let context = Arc::into_raw(Arc::clone(&self.wait)) as usize;
++        let port = port as usize;
++        let thread = std::thread::Builder::new()
++            .name("mio-handle-wait".into())
++            .spawn(move || {
++                let handles = [
++                    target.as_raw_handle() as HANDLE,
++                    cancel_wait.as_raw_handle() as HANDLE,
++                ];
++                // SAFETY: both duplicated handles stay open in this thread for the wait.
++                let outcome = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
++                if outcome == WAIT_OBJECT_0 {
++                    // SAFETY: the port outlives the registration that armed this wait, and
++                    // `context` owns the reference `signaled` will release.
++                    let posted = unsafe {
++                        PostQueuedCompletionStatus(
++                            port as HANDLE,
++                            0,
++                            CALLBACK_KEY,
++                            context as *const OVERLAPPED,
++                        )
++                    };
++                    if posted != 0 {
++                        return;
++                    }
++                }
++                // Cancelled, failed, or the post failed: no packet carries the reference.
++                // SAFETY: it was taken by `arm_fallback` and released nowhere else.
++                drop(unsafe { Arc::from_raw(context as *const Wait) });
++            })
++            .map_err(|err| {
++                // SAFETY: the thread never started, so no packet carries the reference.
++                drop(unsafe { Arc::from_raw(context as *const Wait) });
++                err
++            })?;
++        state.armed = true;
++        state.fallback = Some(Fallback { cancel, thread });
++        Ok(false)
++    }
++}
++
++fn duplicate(handle: HANDLE) -> io::Result<OwnedHandle> {
++    let mut dup = null_mut();
++    // SAFETY: both processes are this one and `handle` is open for the call.
++    let ok = unsafe {
++        let process = GetCurrentProcess();
++        DuplicateHandle(
++            process,
++            handle,
++            process,
++            &mut dup,
++            0,
++            0,
++            DUPLICATE_SAME_ACCESS,
++        )
++    };
++    if ok == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: the call succeeded, so `dup` is an open handle nothing else owns.
++    Ok(unsafe { OwnedHandle::from_raw_handle(dup as _) })
+ }
+ 
+ impl Wait {
+@@ -105,9 +211,23 @@ impl Wait {
+         if !state.armed {
+             return false;
+         }
++        if let Some(fallback) = state.fallback.take() {
++            // SAFETY: `cancel` is the open event the wait thread also waits on.
++            unsafe { SetEvent(fallback.cancel.as_raw_handle() as HANDLE) };
++            // The thread never takes `state`'s lock: it posts (delivery locks later, on the
++            // selector thread) or releases its reference and exits, so joining cannot deadlock.
++            // A packet already posted still delivers; `signaled` then finds `armed` clear or no
++            // registration and reports nothing.
++            let _ = fallback.thread.join();
++            state.armed = false;
++            return true;
++        }
++        let Some(packet) = &self.packet else {
++            return false;
++        };
+         // SAFETY: the packet handle is open. `1` also removes a packet already queued on the port.
+         let status =
+-            unsafe { NtCancelWaitCompletionPacket(self.packet.as_raw_handle() as HANDLE, 1) };
++            unsafe { NtCancelWaitCompletionPacket(packet.as_raw_handle() as HANDLE, 1) };
+         // Any other status leaves the packet's fate to the kernel: keeping the reference leaks
+         // this allocation at worst, while releasing it could free what a delivery still reads.
+         if status != STATUS_SUCCESS {
+@@ -165,6 +285,10 @@ fn signaled(entry: &OVERLAPPED_ENTRY, events: Option<&mut Vec<Event>>) {
+     let wait = unsafe { Arc::from_raw(entry.lpOverlapped.cast_const().cast::<Wait>()) };
+     let mut state = wait.state.lock().unwrap();
+     state.armed = false;
++    if let Some(fallback) = state.fallback.take() {
++        // The wait thread posted and is exiting; it never takes this lock.
++        let _ = fallback.thread.join();
++    }
+     // A packet that outlives its registration reports nothing: the token may be reused or freed.
+     if let (Some(events), Some((_, token))) = (events, &state.registered) {
+         let mut event = Event::new(*token);
+diff --git a/vendor/mio/src/sys/windows/hires_timer.rs b/vendor/mio/src/sys/windows/hires_timer.rs
+index 0c2b9f0..f5724e4 100644
+--- a/vendor/mio/src/sys/windows/hires_timer.rs
++++ b/vendor/mio/src/sys/windows/hires_timer.rs
+@@ -21,12 +21,70 @@ use super::iocp::{CompletionPort, CompletionStatus};
+ use super::overlapped::CALLBACK_KEY;
+ use super::{Event, Overlapped};
+ 
+-windows_link::link!("ntdll.dll" "system" fn NtCreateWaitCompletionPacket(
++// Concord Win7: wait completion packets arrived in Windows 8, so these three are resolved at
++// runtime instead of statically imported; a static import stops the process loading on Win7
++// (STATUS_ENTRYPOINT_NOT_FOUND) before any fallback can run. Absent, they report
++// STATUS_NOT_SUPPORTED: the timer disables itself and `HandleWait` waits on a thread instead.
++type CreatePacket = unsafe extern "system" fn(*mut HANDLE, u32, *const c_void) -> NTSTATUS;
++type AssociatePacket = unsafe extern "system" fn(
++    HANDLE,
++    HANDLE,
++    HANDLE,
++    *const c_void,
++    *const c_void,
++    NTSTATUS,
++    usize,
++    *mut u8,
++) -> NTSTATUS;
++type CancelPacket = unsafe extern "system" fn(HANDLE, u8) -> NTSTATUS;
++
++const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BB_u32 as NTSTATUS;
++
++extern "system" {
++    fn GetModuleHandleW(name: *const u16) -> HANDLE;
++    fn GetProcAddress(module: HANDLE, name: *const u8) -> *const c_void;
++}
++
++fn resolve<T>(name: &[u8]) -> Option<T> {
++    use std::sync::OnceLock;
++    static NTDLL: OnceLock<usize> = OnceLock::new();
++    let module = *NTDLL.get_or_init(|| {
++        let wide: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
++        // SAFETY: `wide` is a NUL-terminated module name; ntdll is always loaded.
++        unsafe { GetModuleHandleW(wide.as_ptr()) as usize }
++    }) as HANDLE;
++    if module.is_null() {
++        return None;
++    }
++    // SAFETY: `name` is a NUL-terminated export name and `module` is ntdll.
++    let proc = unsafe { GetProcAddress(module, name.as_ptr()) };
++    if proc.is_null() {
++        return None;
++    }
++    // SAFETY: the caller names the export whose signature `T` is.
++    Some(unsafe { std::mem::transmute_copy(&proc) })
++}
++
++/// # Safety
++/// Same contract as the ntdll export of this name.
++pub(super) unsafe fn NtCreateWaitCompletionPacket(
+     handle: *mut HANDLE,
+     access: u32,
+     attributes: *const c_void,
+-) -> NTSTATUS);
+-windows_link::link!("ntdll.dll" "system" fn NtAssociateWaitCompletionPacket(
++) -> NTSTATUS {
++    use std::sync::OnceLock;
++    static CREATE: OnceLock<Option<CreatePacket>> = OnceLock::new();
++    match CREATE.get_or_init(|| resolve(b"NtCreateWaitCompletionPacket\0")) {
++        // SAFETY: forwarded under this function's contract.
++        Some(create) => unsafe { create(handle, access, attributes) },
++        None => STATUS_NOT_SUPPORTED,
++    }
++}
++
++/// # Safety
++/// Same contract as the ntdll export of this name.
++#[allow(clippy::too_many_arguments)]
++pub(super) unsafe fn NtAssociateWaitCompletionPacket(
+     packet: HANDLE,
+     port: HANDLE,
+     target: HANDLE,
+@@ -35,11 +93,41 @@ windows_link::link!("ntdll.dll" "system" fn NtAssociateWaitCompletionPacket(
+     status: NTSTATUS,
+     information: usize,
+     already_signaled: *mut u8,
+-) -> NTSTATUS);
+-windows_link::link!("ntdll.dll" "system" fn NtCancelWaitCompletionPacket(
++) -> NTSTATUS {
++    use std::sync::OnceLock;
++    static ASSOCIATE: OnceLock<Option<AssociatePacket>> = OnceLock::new();
++    match ASSOCIATE.get_or_init(|| resolve(b"NtAssociateWaitCompletionPacket\0")) {
++        // SAFETY: forwarded under this function's contract.
++        Some(associate) => unsafe {
++            associate(
++                packet,
++                port,
++                target,
++                key,
++                apc,
++                status,
++                information,
++                already_signaled,
++            )
++        },
++        None => STATUS_NOT_SUPPORTED,
++    }
++}
++
++/// # Safety
++/// Same contract as the ntdll export of this name.
++pub(super) unsafe fn NtCancelWaitCompletionPacket(
+     packet: HANDLE,
+     remove_signaled: u8,
+-) -> NTSTATUS);
++) -> NTSTATUS {
++    use std::sync::OnceLock;
++    static CANCEL: OnceLock<Option<CancelPacket>> = OnceLock::new();
++    match CANCEL.get_or_init(|| resolve(b"NtCancelWaitCompletionPacket\0")) {
++        // SAFETY: forwarded under this function's contract.
++        Some(cancel) => unsafe { cancel(packet, remove_signaled) },
++        None => STATUS_NOT_SUPPORTED,
++    }
++}
+ 
+ /// A request-response loop waits again and again for the same tokio deadline, which each wait recomputes from
+ /// a fresh clock read, so it lands microseconds from the armed one. A deadline no earlier than the armed one and

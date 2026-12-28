@@ -55,12 +55,24 @@ function notice(message) {
   el('notice').classList.toggle('hidden', !message);
 }
 function call(method, args = {}) {
-  const reply = JSON.parse(Window.this.xcall(method, JSON.stringify(args)));
+  let raw;
+  try {
+    raw = Window.this.xcall(method, JSON.stringify(args));
+  } catch (error) {
+    throw new Error(`${method} 调用失败：${error.message || error}`);
+  }
+  let reply;
+  try {
+    reply = JSON.parse(raw);
+  } catch {
+    throw new Error(`${method} 返回了无法解析的响应：${String(raw).slice(0, 200)}`);
+  }
   if (reply.error) throw new Error(reply.error);
   return reply.data;
 }
 
 let page = 'dashboard';
+let lastFeedError = '';
 let state = {};
 let nextId = 0;
 const pending = new Map();
@@ -73,7 +85,12 @@ function request(method, args, done) {
 }
 function action(method, args) {
   notice('');
-  call(method, args);
+  try {
+    call(method, args);
+  } catch (error) {
+    notice(error.message);
+    return;
+  }
   poll();
 }
 function offline() {
@@ -100,8 +117,8 @@ function loadPage() {
     logTail();
     renderVersion();
     if (state.pid) request('version', {}, (version, error) => {
-      if (error) notice(error);
-      renderVersion(error ? '读取失败' : version);
+      if (error) notice(`读取核心版本失败：${error}`);
+      renderVersion(error ? `读取失败：${error}` : version);
     });
   }
 }
@@ -139,7 +156,14 @@ function renderStatus() {
 function renderProfiles() {
   const list = el('files');
   list.textContent = '';
-  const files = call('profiles');
+  let files;
+  try {
+    files = call('profiles');
+  } catch (error) {
+    notice(`读取配置列表失败：${error.message}`);
+    add(list, 'div', 'empty', `读取配置列表失败：${error.message}`);
+    return;
+  }
   if (!files.length) add(list, 'div', 'empty', '尚未导入配置');
   for (const name of files) {
     const row = add(list, 'div', 'row item');
@@ -169,16 +193,17 @@ function loadGroups() {
   request('groups', {}, (data, error) => {
     groupsBusy = false;
     if (error) {
-      if (groups.length) notice(error);
-      else groupError = error;
+      groupError = error;
+      notice(`读取代理组失败：${error}`);
       renderGroups();
       return;
     }
     groups = data;
+    groupError = '';
     renderGroups();
     if (page === 'proxies' && groups.length) {
       request('histories', {}, (history, why) => {
-        if (why) { notice(why); return; }
+        if (why) { notice(`读取延迟历史失败：${why}`); return; }
         for (const name of Object.keys(history)) {
           if (!delays.has(name)) delays.set(name, history[name]);
         }
@@ -194,7 +219,7 @@ function select(group, name) {
   renderGroups();
   request('select', {group: group.name, name}, (data, error) => {
     selecting = '';
-    if (error) { notice(error); loadGroups(); }
+    if (error) { notice(`切换节点「${group.name}」→「${name}」失败：${error}`); loadGroups(); }
     else { groups = data; renderGroups(); }
   });
 }
@@ -214,7 +239,8 @@ function probe(group, name) {
       if (timeout) {
         for (const key of names) delays.set(key, null);
       }
-      if (!timeout || whole) notice(error);
+      // Always show why a probe failed, single-node 504 included.
+      notice(`${whole ? `整组测速「${group.name}」` : `测速节点「${name}」`}失败：${error}`);
     } else if (whole) {
       for (const [key, result] of groupDelays(names, data)) delays.set(key, result);
     } else delays.set(name, measuredDelay(data));
@@ -292,7 +318,7 @@ function loadRules() {
   renderRules('正在读取规则…');
   request('rules', {}, (data, error) => {
     loadingRules = false;
-    if (error) { renderRules(error); return; }
+    if (error) { notice(`读取规则失败：${error}`); renderRules(error); return; }
     rules = data.filter(rule => rule && typeof rule.type === 'string');
     search();
   });
@@ -328,7 +354,12 @@ function renderVersion(core) {
   text('versions', `FlClash32 ${version}   ·   Concord ${core || (state.pid ? '读取中…' : '未连接')}`);
 }
 function logTail() {
-  const logs = call('logTail') || '暂无核心日志';
+  let logs;
+  try {
+    logs = call('logTail') || '暂无核心日志';
+  } catch (error) {
+    logs = `读取日志失败：${error.message}`;
+  }
   if (logs === el('logs').textContent) return;
   text('logs', logs);
   el('logs').scrollTo(0, el('logs').scrollHeight);
@@ -340,6 +371,10 @@ function poll() {
   const events = state.events || [];
   delete state.events;
   if (state.notice) notice(state.notice);
+  const feedError = [state.feedErrors?.traffic && `流量 ${state.feedErrors.traffic}`,
+    state.feedErrors?.memory && `内存 ${state.feedErrors.memory}`].filter(Boolean).join('；');
+  if (feedError && feedError !== lastFeedError) notice(`实时数据读取失败：${feedError}`);
+  lastFeedError = feedError;
   if (JSON.stringify(state) !== JSON.stringify(previous)) renderStatus();
   const changedCore = state.pid !== previous.pid;
   if (previous.pid && changedCore) {

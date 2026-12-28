@@ -558,6 +558,7 @@ mod app {
     }
 
     fn report(window: usize, why: String) {
+        bridge::record_error("界面", &why);
         let native = APP.with(|slot| {
             let mut slot = slot.borrow_mut();
             let Some(app) = slot.as_mut() else { return true };
@@ -1200,7 +1201,7 @@ mod app {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => Err("请求已中断".into()),
+                Err(TryRecvError::Disconnected) => Err("模式/配置读取已中断：控制器请求线程提前结束（核心可能已停止或崩溃）".into()),
             };
             match result {
                 Err(why) if mode.is_some() => complaint = Some(format!("模式切换失败：{why}")),

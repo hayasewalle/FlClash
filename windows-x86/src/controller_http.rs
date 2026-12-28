@@ -14,24 +14,38 @@ pub const PROBE: Duration = Duration::from_millis(DELAY_MS as u64 + 8000);
 
 #[derive(Debug)]
 enum Failure {
-    Io(ErrorKind),
+    Io(io::Error),
     Message(String),
 }
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
-        Self::Io(error.kind())
+        Self::Io(error)
     }
 }
 
 impl Failure {
+    fn retryable(&self) -> bool {
+        matches!(self, Self::Io(error)
+            if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut | ErrorKind::WouldBlock))
+    }
+
     fn message(self) -> String {
         match self {
-            Self::Io(ErrorKind::ConnectionRefused) => "控制器拒绝连接，请检查核心是否已启动".into(),
-            Self::Io(ErrorKind::TimedOut | ErrorKind::WouldBlock) => "请求控制器超时，请稍后重试".into(),
-            Self::Io(ErrorKind::InvalidData) => "控制器返回了无效的 HTTP 响应".into(),
-            Self::Io(ErrorKind::UnexpectedEof) => "控制器响应不完整".into(),
-            Self::Io(_) => "与控制器通信失败，请检查核心是否仍在运行".into(),
+            Self::Io(error) => {
+                let reason = match error.kind() {
+                    ErrorKind::ConnectionRefused => "控制器拒绝连接，请检查核心是否已启动",
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock => "请求控制器超时，请稍后重试",
+                    ErrorKind::InvalidData => "控制器返回了无效的 HTTP 响应",
+                    ErrorKind::UnexpectedEof => "控制器响应不完整",
+                    _ => "与控制器通信失败，请检查核心是否仍在运行",
+                };
+                // Keep the raw OS code: it is the only evidence a field report can quote.
+                match error.raw_os_error() {
+                    Some(code) => format!("{reason}（os error {code}：{error}）"),
+                    None => format!("{reason}（{error}）"),
+                }
+            }
             Self::Message(message) => message,
         }
     }
@@ -39,9 +53,7 @@ impl Failure {
 
 fn request<T>(verb: &str, path: &str, mut attempt: impl FnMut() -> Result<T, Failure>) -> Result<T, String> {
     let result = match attempt() {
-        Err(Failure::Io(ErrorKind::ConnectionRefused | ErrorKind::TimedOut | ErrorKind::WouldBlock))
-            if verb == "GET" =>
-        {
+        Err(error) if verb == "GET" && error.retryable() => {
             std::thread::sleep(Duration::from_millis(300));
             attempt()
         }
@@ -136,7 +148,7 @@ fn read_json(body: &mut dyn Read, limit: usize) -> Result<Value, Failure> {
     let mut bytes = Vec::new();
     body.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit { return Err(Failure::Message("控制器响应超过大小限制".into())); }
-    serde_json::from_slice(&bytes).map_err(|_| Failure::Message("控制器返回了无效的 JSON".into()))
+    serde_json::from_slice(&bytes).map_err(|e| Failure::Message(format!("控制器返回了无效的 JSON：{e}")))
 }
 
 fn http_error(status: u16, body: &mut dyn Read) -> String {
@@ -150,8 +162,12 @@ fn http_error(status: u16, body: &mut dyn Read) -> String {
     let reason = format!("{reason}（HTTP {status}）");
     let error = read_json(body, 64 * 1024).ok();
     match error.as_ref().and_then(|value| value["message"].as_str()) {
-        Some(message) if !message.to_ascii_lowercase().contains("os error") => format!("{reason}：{message}"),
-        _ => reason,
+        // Never filter the core's own message: an embedded os error is the diagnosis.
+        Some(message) => format!("{reason}：{}", message.chars().take(300).collect::<String>()),
+        None => match error.as_ref() {
+            Some(value) => format!("{reason}：{}", value.to_string().chars().take(300).collect::<String>()),
+            None => reason,
+        },
     }
 }
 
@@ -174,5 +190,36 @@ fn read_frames(
         if let Err(TrySendError::Disconnected(_)) = tx.try_send((Instant::now(), data)) {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_failures_keep_the_raw_os_code() {
+        let failure = Failure::from(io::Error::from_raw_os_error(10061));
+        let message = failure.message();
+        assert!(message.contains("os error 10061"), "{message}");
+        assert!(Failure::from(io::Error::from_raw_os_error(10060)).retryable());
+    }
+
+    #[test]
+    fn http_errors_keep_the_core_message_including_os_errors() {
+        let mut body = &br#"{"message":"dial failed: os error 10060"}"#[..];
+        let message = http_error(504, &mut body);
+        assert!(message.contains("HTTP 504"), "{message}");
+        assert!(message.contains("os error 10060"), "{message}");
+    }
+
+    #[test]
+    fn request_errors_name_the_path() {
+        let result: Result<(), String> = request("PUT", "/proxies/G", || {
+            Err(Failure::from(io::Error::from_raw_os_error(10061)))
+        });
+        let message = result.unwrap_err();
+        assert!(message.starts_with("/proxies/G："), "{message}");
+        assert!(message.contains("10061"), "{message}");
     }
 }

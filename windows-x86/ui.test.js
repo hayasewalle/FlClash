@@ -62,7 +62,7 @@ test('rejected and failed group requests leave prior measurements intact and all
   ctx.request = (_, args, done) => done(null, failed);
   ctx.probe(group);
   assert.deepEqual([...delays.values()], [15, 23]);
-  assert.deepEqual(notices, [busy, failed]);
+  assert.deepEqual(notices, [`整组测速「choice」失败：${busy}`, `整组测速「choice」失败：${failed}`]);
   assert.equal(vm.runInContext('testing.size + testingGroups.size', ctx), 0);
   ctx.request = (_, args, done) => done({B:80});
   ctx.probe(group);
@@ -77,7 +77,7 @@ test('a group HTTP 504 marks every member as timed out', () => {
   assert.equal(vm.runInContext('testing.size + testingGroups.size', ctx), 0);
 });
 
-test('single probes report connection errors but show HTTP 504 only on the badge', () => {
+test('single probes always report the failure reason, HTTP 504 included', () => {
   const {ctx, group, delays, notices} = connected();
   const failed = '/proxies/A/delay?timeout=5000：请求控制器超时，请稍后重试';
   ctx.request = (_, args, done) => done(null, failed);
@@ -86,7 +86,10 @@ test('single probes report connection errors but show HTTP 504 only on the badge
   ctx.request = (_, args, done) => done(null, '/proxies/A/delay?timeout=5000：测速超时（HTTP 504）');
   ctx.probe(group, 'A');
   assert.deepEqual([...delays.values()], [null, 23]);
-  assert.deepEqual(notices, [failed]);
+  assert.deepEqual(notices, [
+    `测速节点「A」失败：${failed}`,
+    '测速节点「A」失败：/proxies/A/delay?timeout=5000：测速超时（HTTP 504）',
+  ]);
   assert.equal(vm.runInContext('testing.size', ctx), 0);
 });
 
@@ -94,6 +97,7 @@ test('a failed first group load is not an empty result while both feeds are live
   const ctx = ui();
   const elements = {groupCount:{}, reloadGroups:{}, groups:{appendChild(item) { this.item = item; }}};
   ctx.document.getElementById = id => elements[id];
+  ctx.notice = () => {};
   ctx.document.createElement = () => ({});
   ctx.renderStatus = () => {};
   const error = '/group：请求控制器超时，请稍后重试';
@@ -126,7 +130,7 @@ test('failed group refresh keeps the list and does not request histories', () =>
   };
   ctx.loadGroups();
   assert.deepEqual(calls, ['groups']);
-  assert.deepEqual(notices, ['连接失败']);
+  assert.deepEqual(notices, ['读取代理组失败：连接失败']);
   assert.equal(vm.runInContext('groups[0]', ctx), group);
   assert.equal(vm.runInContext('groupsBusy', ctx), false);
 });
@@ -172,4 +176,32 @@ test('a core disconnect clears probes and discards a late result', () => {
   assert.equal(vm.runInContext('testing.has("A")', ctx), true);
   ctx.poll();
   assert.equal(vm.runInContext('groups.length + testing.size + delays.size + pending.size', ctx), 0);
+});
+
+test('a failed first group load shows the reason in both the notice and the list', () => {
+  const ctx = ui();
+  const notices = [];
+  ctx.notice = message => { if (message) notices.push(message); };
+  ctx.renderGroups = () => {};
+  vm.runInContext('state = {pid:42, running:true}; page = "proxies"', ctx);
+  const error = '/group：请求控制器超时，请稍后重试（os error 10060）';
+  ctx.request = (_, args, done) => done(null, error);
+  ctx.loadGroups();
+  assert.deepEqual(notices, [`读取代理组失败：${error}`]);
+  assert.equal(vm.runInContext('groupError', ctx), error);
+});
+
+test('feed failures surface once with their reason and clear on recovery', () => {
+  const ctx = ui();
+  const notices = [];
+  ctx.notice = message => { if (message) notices.push(message); };
+  ctx.renderStatus = ctx.loadPage = () => {};
+  const polls = [
+    {pid:42, running:true, feedErrors:{traffic:'/traffic：控制器拒绝连接（os error 10061）'}},
+    {pid:42, running:true, feedErrors:{traffic:'/traffic：控制器拒绝连接（os error 10061）'}},
+    {pid:42, running:true, feedErrors:{}},
+  ];
+  ctx.call = method => method === 'poll' ? polls.shift() : null;
+  ctx.poll(); ctx.poll(); ctx.poll();
+  assert.deepEqual(notices, ['实时数据读取失败：流量 /traffic：控制器拒绝连接（os error 10061）']);
 });

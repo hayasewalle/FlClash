@@ -19,6 +19,11 @@ BANNED_SYMBOLS = {
     'PrefetchVirtualMemory', 'GetCurrentPackageId', 'GetPackageFamilyName',
     'IsWow64Process2', 'SetProcessMitigationPolicy', 'GetCurrentThreadStackLimits',
     'AddDllDirectory', 'RemoveDllDirectory', 'SetDefaultDllDirectories',
+    # ntdll wait completion packets (Windows 8+): statically imported by vendored mio, they
+    # stopped concord.exe loading on Win7 (STATUS_ENTRYPOINT_NOT_FOUND) while this gate passed.
+    # Symbol-level checks must cover ntdll too, not only DLL names and kernel32.
+    'NtCreateWaitCompletionPacket', 'NtAssociateWaitCompletionPacket',
+    'NtCancelWaitCompletionPacket',
 }
 
 
