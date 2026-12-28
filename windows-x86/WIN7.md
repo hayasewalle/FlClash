@@ -1,11 +1,12 @@
 # FlClash32 on Windows 7 SP1 (x86)
 
 **Experimental, not a verified Windows 7 release.** Extract the entire ZIP to
-a new directory and run `FlClash32.exe`. Keep `concord.exe` beside it. The
-current Win32 shell supports file and URL import, config validation, start/stop,
-mode selection, system proxy and a log tail. It starts the core directly.
-Tailscale is disabled; there is no service installation or TUN switch in the UI.
-The five-page UI below is a proposal, not part of the ZIP.
+a new directory and run `FlClash32.exe`. Keep `concord.exe` beside it. The Stage B MVP loads the five-page UI
+from the EXE using the packaged `sciter.dll`. If the DLL is absent or the UI
+fails to initialize, the original Win32 shell still supports URL/file import,
+validation, start/stop, mode selection, system proxy and a log tail. Both
+start the core directly. Tailscale is disabled; there is no service installation
+or TUN switch in the UI.
 
 Keep `geoip.metadb`, `GeoSite.dat` and `ASN.mmdb` beside `FlClash32.exe`
 so first startup needs no direct GitHub access for these databases. The shell
@@ -68,7 +69,7 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
   `Refusal` warns unless `CONCORD_DIST_RELEASE` is present (even empty) or
   `CONCORD_TSNET_REQUIRED=1`. An empty `CONCORD_TSNET_SHA256` is also an
   error. The workflow checks the release tree and allows only the three
-  EXEs in the package, without depending on Cargo JSON messages. The Win7
+  EXEs and the pinned Sciter DLL as package binaries, without depending on Cargo JSON messages. The Win7
   patch also refuses runtime tsnet loading, including a leftover DLL.
 - The helper embeds the name and SHA-256 of this `concord.exe`, with no
   companion library. `helper.exe` is a build artifact, not an installed
@@ -76,7 +77,9 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
 - Link only the final EXEs with `/SUBSYSTEM:WINDOWS,6.01` (shell, matching
   `windows_subsystem`) or `/SUBSYSTEM:CONSOLE,6.01` (core/helper). Check
   PE32 i386, subsystem version <= 6.1 at optional-header offsets 48/50 and
-  EXE type at 68. Audit the embedded Wintun input separately too.
+  EXE type at 68. `windows-x86/verify_win7.py` applies the PE and import
+  gate to the EXEs, Sciter and the embedded Wintun input. The Win10 workflow
+  runs the same Win7 gate on Sciter alone in addition to its own PE32 check.
 - `dumpbin /imports` checks named imports, including delay imports, against
   a denylist, not a full Win7 export database. It rejects dynamic CRTs,
   `bcryptprimitives.dll`, `combase.dll`, selected newer API sets and APIs
@@ -104,33 +107,43 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
    and filesystem semantics need testing. Verify service and driver loading
    separately before claiming helper or TUN support.
 
-## Stage B: proposed 0.8.92-style UI
+## Stage B: implemented MVP, pending Windows validation
 
-The reference is the classic Material You look, not a promise of an exact
-port. Compare actual Win7 x86 builds before choosing a host:
+Both x86 workflows run `windows-x86/fetch_sciter.py`. It downloads
+[`bin/windows/x32/sciter.dll`](https://github.com/c-smile/sciter-js-sdk/blob/e3f9580f25a2ca09eca8b7a725c0af7ec4e80f54/bin/windows/x32/sciter.dll)
+from `c-smile/sciter-js-sdk` commit `e3f9580f25a2ca09eca8b7a725c0af7ec4e80f54`
+(4.4.8.34.9361, windowed API v9, 6,372,352 bytes) and the SDK notice
+`sciter-sdk-LICENSE.txt`. Download or digest failure stops the build. DLL SHA-256:
+`08ea16fb3f0889a42a7d6654e8bb1332f248c115a82195bfa5e27eed7ec26687`.
 
-| Host | Trade-offs to validate |
-| --- | --- |
-| Sciter.JS | Potentially smaller; verify x86 availability, Win7 rendering, CSS/JS differences and redistribution terms with GPL packaging. |
-| CEF 109 x86 | Chromium 109 was the last Win7 line. Larger, multi-process and obsolete; check binary availability, notices and memory. No remote content in a privileged UI. |
-| miniblink | Estimate: +20 MB. Verify Win7 x86 support and JS callbacks into the Rust shell via the C API. Main risks: unclear redistribution terms and binary provenance. |
-| Native custom draw | Avoids a web runtime; more layout, accessibility and rendering work in the shell. |
+This Application uses Sciter Engine (http://sciter.com/), copyright Terra Informatica Software, Inc.
 
-Prototype Sciter first if compatible. Fall back to CEF 109 if we cannot
-confirm permission to redistribute Sciter. Avoid miniblink until its license
-and the origin of its binaries can be verified. Keep local assets and a
-narrow shell bridge. The standalone `concord run` controller
-exposes the following routes; the embedded host API is a different contract.
+- Only use a trusted package directory. The shell loads the sibling DLL by
+  absolute path at runtime. HTML, CSS and JS are embedded; the host rejects
+  resource requests other than the two embedded style and script URLs. No
+  script file or socket access is enabled. `Window.this.xcall` dispatches
+  named actions, not arbitrary HTTP, filesystem paths or commands.
+- The classic 0.8.92-style dashboard shows process and system proxy status,
+  confirmed routing mode, `/traffic` rates and totals, `/memory` and group
+  selections. Controller workers use WinINet direct to `127.0.0.1:9090`
+  after checking listener ownership. UI-thread polling drains results;
+  disconnects clear live values. Core exit and proxy restoration do not
+  depend on the script timer.
+- Profiles: import or select while stopped. A URL import replaces
+  `subscription.yaml`. Start to validate and apply. The remembered URL is
+  in `state.txt`, not logged by the shell. Keep this file private.
+- Proxies: expand groups, choose a Selector/fixed member and verify `now`,
+  test one node or a whole group (5 s probe timeout, 13 s HTTP timeout),
+  and sort by measured latency. Automatic groups are read-only. Missing
+  results in a completed group test are failures, not zero latency.
+- Rules: searchable, read-only snapshot, 60 rows per page. Refresh for new
+  hit counts. Tools: system proxy, last 16 KiB of `core.log`, shell/core
+  versions and the profiles folder. No WebDAV, per-app proxy, rule editing,
+  custom overrides, Tailscale controls or automatic updates.
 
-- Dashboard: start/stop via shell, mode via `PATCH /configs`, `GET /traffic`
-  and `GET /memory` streams.
-- Proxies: `GET /proxies`, `GET /group`, `PUT /proxies/{group}` and
-  `GET /proxies/{name}/delay`.
-- Profiles: URL/file import, list, switch and update via shell; validate
-  the rewritten runtime profile before standalone `PUT /configs`.
-- Rules: read-only `GET /rules`.
-- Tools/settings: system proxy via shell and `GET /logs` stream. Later:
-  `GET /connections` (snapshot or WebSocket), `GET /version`, language/theme.
-
-MVP excludes TUN controls, WebDAV, per-app proxy, rule editing, custom
-overwrites, Tailscale and auto-update. No UI runtime is bundled in Stage A.
+On Win7 SP1 x86 and Win10 x86, check both the packaged UI and the fallback
+with the DLL moved away. Exercise a failed import, mode and selection
+read-back, Unicode node names, partial and all-failed group tests, search,
+core exit during a probe, close cancellation and proxy restoration. Verify
+rendering and startup on an SSE2 machine; the PE gate does not test CPU or
+GPU compatibility, or recover from a native crash inside the DLL.

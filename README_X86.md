@@ -2,13 +2,13 @@
 
 给 **32 位 Windows + Xeon E5 全系**的 FlClash。官方版是 Flutter 桌面应用，Flutter 没有 ia32（32 位 x86）桌面目标，官方 GUI 在 32 位系统上根本编译不出来。所以这个版本不是把官方界面硬编译一遍，而是：
 
-- **原生 Win32 轻量外壳** `FlClash32.exe`（`windows-x86/`，Rust + windows-sys，无 WebView）
+- **原生 Win32 外壳** `FlClash32.exe`（`windows-x86/`，Rust + windows-sys，同目录的 `sciter.dll` 加载嵌入式五页 UI，初始化失败回退系统控件）
 - **Concord 核心 i686 构建** `concord.exe`（与官方版同一个核心，子模块打 `patches/concord-i686.patch`）
 - **helper i686 构建** `helper.exe`（官方 `services/helper`，带 windows-service feature）
 
 ## E5 全系兼容依据
 
-Xeon E5 v1/v2 没有 AVX2（v3 起才有），所以全部二进制按 **i686 + SSE2 基线**编译，不使用 AVX/AVX2/BMI2/FMA：
+Xeon E5 v1/v2 没有 AVX2（v3 起才有），所以本仓库构建的二进制按 **i686 + SSE2 基线**编译。预编译的 Sciter 引擎仍需在目标 CPU 上验证：
 
 - Rust：`CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-cpu=pentium4`
 - C/C++（BoringSSL / aws-lc）：MSVC x86 默认即 SSE2，另显式 `CFLAGS/CXXFLAGS=/arch:SSE2`；这两个库的汇编是运行时 CPU 检测分发的，只在 CPU 支持时才走 AVX 路径，E5 v1 上自动走 SSE2 路径
@@ -29,7 +29,7 @@ Xeon E5 v1/v2 没有 AVX2（v3 起才有），所以全部二进制按 **i686 + 
 
 ## 与官方版的差异 / 局限
 
-- 界面是原生 Win32 窗口，没有官方 Flutter GUI 的节点列表、延迟测试、连接视图、流量统计、主题等
+- 阶段 B 五页 MVP 另提供流量与内存、配置切换、代理组与节点测速、只读规则搜索和工具页。回退界面仅有上述最小功能集。没有连接视图和主题设置。
 - **没有 TUN 开关**：核心里编进了官方 x86 版 `wintun.dll`（0.14.1，CI 从 wintun.net 下载并校验 SHA-256 后嵌入），但外壳没有接 TUN 开关、也没有走 helper 提权流程；自己在配置里写 `tun:` 并以管理员身份运行核心理论上能开，**未验证**
 - Tailscale（`concord_tsnet.dll`）：CI 会尝试用 Go `GOARCH=386` + i686 MinGW 真构建；若 Go 386 构建失败，核心按上游设计只警告、照常打包，只是没有 Tailscale 功能（构建日志里会有 warning，zip 里没有这个 dll）
 - 关闭窗口时若核心在跑，会弹窗确认，确认后停核心、恢复系统代理再退出（没有托盘最小化）
@@ -46,3 +46,6 @@ Xeon E5 v1/v2 没有 AVX2（v3 起才有），所以全部二进制按 **i686 + 
 - FlClash：https://github.com/concord-net/FlClash （GPL-3.0）
 - Concord 核心：https://github.com/concord-net/concord
 - wintun：https://www.wintun.net/ （DLL 按其 Prebuilt Binaries License 随包分发，许可文本在 zip 内 `wintun-LICENSE.txt`）
+- Sciter：`c-smile/sciter-js-sdk` 提交 `e3f9580f25a2ca09eca8b7a725c0af7ec4e80f54`，随包附 `sciter-sdk-LICENSE.txt`。
+
+This Application uses Sciter Engine (http://sciter.com/), copyright Terra Informatica Software, Inc.

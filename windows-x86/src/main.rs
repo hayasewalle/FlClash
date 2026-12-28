@@ -1,13 +1,9 @@
-//! FlClash32: a native Win32 shell for 32-bit Windows.
-//!
-//! Flutter has no ia32 desktop target, so the official GUI cannot be built for
-//! 32-bit Windows at all. This shell covers the minimum usable set on top of
-//! the Concord core (`concord.exe` beside this executable): import a
-//! subscription or a local profile, start/stop the core, toggle the system
-//! proxy, and switch rule/global/direct through the core's REST API.
-//! Everything targets i686 with an SSE2 ceiling so every Xeon E5 runs it.
+//! Both Win32 front ends share the same Concord child, profile and proxy lease.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(any(windows, test))]
+mod protocol;
 
 #[cfg(not(windows))]
 fn main() {
@@ -21,6 +17,12 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    mod bridge;
+    mod controller;
+    mod sciter;
+
+    use crate::protocol::MODES;
+    use controller::controller_mode;
     use std::cell::RefCell;
     use std::ffi::{c_void, OsString};
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -100,7 +102,6 @@ mod app {
     const MB_YESNO: u32 = 0x0004;
     const MB_ICONERROR: u32 = 0x0010;
     const MB_ICONQUESTION: u32 = 0x0020;
-    const MB_ICONINFORMATION: u32 = 0x0040;
     const IDYES: i32 = 6;
     const SW_SHOW: i32 = 5;
     const COLOR_WINDOW: i32 = 5;
@@ -116,14 +117,13 @@ mod app {
     const ID_PROFILE: usize = 109;
     const TIMER_ID: usize = 1;
 
-    const MODES: [&str; 3] = ["rule", "global", "direct"];
     const MODE_LABELS: [&str; 3] = ["规则", "全局", "直连"];
     const PROXY_NAMES: [&str; 3] = ["ProxyEnable", "ProxyServer", "ProxyOverride"];
     type ProxySnapshot = [Option<(u32, Vec<u8>)>; 3];
     type ControllerJob = (Option<usize>, Receiver<Result<usize, String>>);
 
-    struct App {
-        window: usize,
+    #[derive(Clone, Copy)]
+    struct Controls {
         url: usize,
         start: usize,
         proxy: usize,
@@ -131,6 +131,15 @@ mod app {
         status: usize,
         profile_label: usize,
         log: usize,
+    }
+
+    #[derive(Default)]
+    struct App {
+        window: usize,
+        native: Option<Controls>,
+        subscription_url: String,
+        jobs: bridge::Jobs,
+        notice: Option<String>,
         core: Option<Child>,
         checking: bool,
         import: Option<Receiver<Result<Vec<u8>, String>>>,
@@ -260,6 +269,7 @@ mod app {
             }
         };
         unsafe {
+            if sciter::run() { return; }
             let instance = GetModuleHandleW(null());
             let class = wide("FlClash32Window");
             let mut window_class: WNDCLASSW = std::mem::zeroed();
@@ -297,13 +307,17 @@ mod app {
                 message_box(0, "无法创建核心状态监视定时器。", MB_OK | MB_ICONERROR);
                 return;
             }
-            let mut message: MSG = std::mem::zeroed();
-            while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            let _ = cleanup();
+            message_loop();
         }
+    }
+
+    unsafe fn message_loop() {
+        let mut message: MSG = std::mem::zeroed();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        let _ = cleanup();
     }
 
     unsafe fn control(
@@ -393,31 +407,14 @@ mod app {
             336,
             ID_LOG,
         );
-        let mut app = App {
-            window: window as usize,
-            url,
-            start,
-            proxy,
-            mode,
-            status,
-            profile_label,
-            log,
-            core: None,
-            checking: false,
-            import: None,
-            controller: None,
-            requested_mode: None,
-            current_mode: None,
-            controller_error: None,
-            profile: None,
-            proxy_on: false,
-            saved_proxy: None,
-            last_log: String::new(),
-            last_status: String::new(),
-        };
+        init_app(window, Some(Controls { url, start, proxy, mode, status, profile_label, log }));
+        refresh(true);
+    }
+
+    fn init_app(window: HWND, native: Option<Controls>) {
+        let mut app = App { window: window as usize, native, ..App::default() };
         restore_state(&mut app);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
-        refresh(true);
     }
 
     fn state_path() -> PathBuf {
@@ -430,7 +427,8 @@ mod app {
         };
         for line in text.lines() {
             if let Some(url) = line.strip_prefix("url=") {
-                set_text(app.url, url);
+                app.subscription_url = url.to_string();
+                if let Some(ui) = app.native { set_text(ui.url, url); }
             }
             if let Some(profile) = line.strip_prefix("profile=") {
                 let path = PathBuf::from(profile);
@@ -439,13 +437,13 @@ mod app {
                 }
             }
         }
-        if let Some(profile) = &app.profile {
-            set_text(app.profile_label, &format!("配置：{}", profile.display()));
+        if let (Some(ui), Some(profile)) = (app.native, &app.profile) {
+            set_text(ui.profile_label, &format!("配置：{}", profile.display()));
         }
     }
 
     fn save_state(app: &App) {
-        let url = get_text(app.url);
+        let url = app.native.map_or_else(|| app.subscription_url.clone(), |ui| get_text(ui.url));
         let profile = app
             .profile
             .as_ref()
@@ -535,7 +533,10 @@ mod app {
 
     fn on_command(id: usize, notify: u32) {
         match id {
-            ID_IMPORT => import_subscription(),
+            ID_IMPORT => {
+                let url = APP.with(|slot| slot.borrow().as_ref().and_then(|app| app.native).map(|ui| get_text(ui.url)));
+                if let Some(url) = url { import_subscription(url); }
+            }
             ID_FILE => import_file(),
             ID_START => toggle_core(),
             ID_PROXY => toggle_proxy(),
@@ -556,26 +557,35 @@ mod app {
         })
     }
 
-    fn import_subscription() {
-        let (window, url) = APP.with(|slot| {
-            let slot = slot.borrow();
-            let app = slot.as_ref().expect("app");
-            (app.window, get_text(app.url).trim().to_string())
+    fn report(window: usize, why: String) {
+        let native = APP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(app) = slot.as_mut() else { return true };
+            if app.native.is_some() { return true; }
+            app.notice = Some(why.clone());
+            false
         });
-        if url.is_empty() {
-            message_box(window, "先填订阅链接。", MB_OK | MB_ICONINFORMATION);
+        if native { message_box(window, &why, MB_OK | MB_ICONERROR); }
+    }
+
+    fn import_subscription(url: String) {
+        let url = url.trim().to_string();
+        let window = APP.with(|slot| slot.borrow().as_ref().expect("app").window);
+        if url.is_empty() || url.contains(['\r', '\n', '\0']) {
+            report(window, "请填写有效的订阅链接。".into());
             return;
         }
         if APP.with(|slot| slot.borrow().as_ref().is_some_and(|app| app.import.is_some())) {
             return;
         }
+        APP.with(|slot| slot.borrow_mut().as_mut().expect("app").subscription_url = url.clone());
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new().spawn(move || {
             let _ = tx.send(download(&url).and_then(subscription_content));
         }) {
             Ok(_) => APP.with(|slot| slot.borrow_mut().as_mut().expect("app").import = Some(rx)),
             Err(why) => {
-                message_box(window, &format!("无法启动订阅下载：{why}"), MB_OK | MB_ICONERROR);
+                report(window, format!("无法启动订阅下载：{why}"));
             }
         }
     }
@@ -596,7 +606,7 @@ mod app {
             match result.and_then(|bytes| store_subscription(&bytes)) {
                 Ok(path) => adopt_profile(path),
                 Err(why) => {
-                    message_box(window, &format!("订阅导入失败：{why}"), MB_OK | MB_ICONERROR);
+                    report(window, format!("订阅导入失败：{why}"));
                 }
             }
         }
@@ -784,7 +794,7 @@ mod app {
         if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
             let error = unsafe { CommDlgExtendedError() };
             if error != 0 {
-                message_box(window, &format!("无法选择配置文件（错误 {error:#x}）。"), MB_OK | MB_ICONERROR);
+                report(window, format!("无法选择配置文件（错误 {error:#x}）。"));
             }
             return;
         }
@@ -799,7 +809,7 @@ mod app {
         match std::fs::copy(&source, &target) {
             Ok(_) => adopt_profile(target),
             Err(why) => {
-                message_box(window, &format!("导入失败：{why}"), MB_OK | MB_ICONERROR);
+                report(window, format!("导入失败：{why}"));
             }
         }
     }
@@ -807,7 +817,9 @@ mod app {
     fn adopt_profile(path: PathBuf) {
         APP.with(|slot| {
             if let Some(app) = slot.borrow_mut().as_mut() {
-                set_text(app.profile_label, &format!("配置：{}", path.display()));
+                if let Some(ui) = app.native {
+                    set_text(ui.profile_label, &format!("配置：{}", path.display()));
+                }
                 app.profile = Some(path);
                 app.import = None;
                 save_state(app);
@@ -914,7 +926,7 @@ mod app {
             result.err().map(|why| (app.window, why))
         });
         if let Some((window, why)) = complaint {
-            message_box(window, &why, MB_OK | MB_ICONERROR);
+            report(window, why);
         }
         refresh(true);
     }
@@ -978,6 +990,7 @@ mod app {
 
     fn clear_core(app: &mut App) {
         app.core = None;
+        app.jobs = bridge::Jobs::default();
         app.checking = false;
         app.controller = None;
         app.requested_mode = None;
@@ -986,8 +999,9 @@ mod app {
     }
 
     fn set_proxy_checkbox(app: &App, checked: bool) {
+        let Some(ui) = app.native else { return };
         unsafe {
-            SendMessageW(hwnd(app.proxy), BM_SETCHECK, usize::from(checked), 0);
+            SendMessageW(hwnd(ui.proxy), BM_SETCHECK, usize::from(checked), 0);
         }
     }
 
@@ -995,13 +1009,16 @@ mod app {
         let complaint = APP.with(|slot| {
             let mut slot = slot.borrow_mut();
             let app = slot.as_mut()?;
-            let checked = unsafe { SendMessageW(hwnd(app.proxy), BM_GETCHECK, 0, 0) } == 1;
+            let checked = match app.native {
+                Some(ui) => unsafe { SendMessageW(hwnd(ui.proxy), BM_GETCHECK, 0, 0) == 1 },
+                None => !app.proxy_on && app.saved_proxy.is_none(),
+            };
             let result = if checked { enable_proxy(app) } else { restore_proxy(app) };
             set_proxy_checkbox(app, app.proxy_on);
             result.err().map(|why| (app.window, why))
         });
         if let Some((window, why)) = complaint {
-            message_box(window, &why, MB_OK | MB_ICONERROR);
+            report(window, why);
         }
         refresh(true);
     }
@@ -1148,7 +1165,8 @@ mod app {
         APP.with(|slot| {
             let mut slot = slot.borrow_mut();
             let Some(app) = slot.as_mut() else { return };
-            let index = unsafe { SendMessageW(hwnd(app.mode), CB_GETCURSEL, 0, 0) };
+            let Some(ui) = app.native else { return };
+            let index = unsafe { SendMessageW(hwnd(ui.mode), CB_GETCURSEL, 0, 0) };
             if app.core.is_some() && !app.checking {
                 app.requested_mode = usize::try_from(index).ok().filter(|i| *i < MODES.len());
             }
@@ -1156,59 +1174,15 @@ mod app {
         refresh(false);
     }
 
-    fn controller_mode(pid: u32, mode: Option<usize>) -> Result<usize, String> {
-        const CONTROLLER_PORT: u16 = 9090;
-        if !owns_listener(pid, CONTROLLER_PORT) {
-            return Err("核心尚未监听控制端口，或端口已被其他程序占用".into());
-        }
-        let session = InternetHandle::open(INTERNET_OPEN_TYPE_DIRECT, 1500)?;
-        let host = wide("127.0.0.1");
-        let connection = InternetHandle::new(unsafe {
-            InternetConnectW(session.0, host.as_ptr(), CONTROLLER_PORT, null(), null(), INTERNET_SERVICE_HTTP, 0, 0)
-        })?;
-        let verb = wide(if mode.is_some() { "PATCH" } else { "GET" });
-        let path = wide("/configs");
-        let request = InternetHandle::new(unsafe {
-            HttpOpenRequestW(connection.0, verb.as_ptr(), path.as_ptr(), null(), null(), null(),
-                INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI
-                    | INTERNET_FLAG_NO_AUTO_REDIRECT | INTERNET_FLAG_NO_AUTH | INTERNET_FLAG_NO_COOKIES, 0)
-        })?;
-        // PATCH changes general settings such as mode; PUT reloads a profile.
-        let body = mode.map_or_else(String::new, |mode| format!("{{\"mode\":\"{}\"}}", MODES[mode]));
-        let headers = wide("Content-Type: application/json\r\n");
-        if mode.is_some() && !owns_listener(pid, CONTROLLER_PORT) {
-            return Err("核心控制器已停止".into());
-        }
-        if unsafe { HttpSendRequestW(request.0, headers.as_ptr(), (headers.len() - 1) as u32,
-            body.as_ptr().cast(), body.len() as u32) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        let status = request.status()?;
-        if !(200..300).contains(&status) { return Err(controller_http_error(status)); }
-        if let Some(mode) = mode { return Ok(mode); }
-        let bytes = request.read(1024 * 1024, Instant::now() + Duration::from_secs(3))?;
-        parse_mode(&bytes).ok_or_else(|| "控制器没有返回已知的 mode".into())
-    }
-
     fn controller_http_error(status: u32) -> String {
         let reason = match status {
             401 | 403 => "鉴权被拒绝",
-            404 => "找不到配置接口",
+            404 => "找不到接口、代理组或节点",
+            504 => "测速超时",
             503 => "服务暂不可用，配置可能尚未应用",
             _ => "请求失败",
         };
         format!("{reason}（HTTP {status}）")
-    }
-
-    fn parse_mode(bytes: &[u8]) -> Option<usize> {
-        let text = std::str::from_utf8(bytes).ok()?;
-        for (at, key) in text.match_indices("\"mode\"") {
-            let tail = &text[at + key.len()..];
-            if let Some((value, _)) = tail.trim_start().strip_prefix(':').and_then(|tail| tail.trim_start().strip_prefix('"')).and_then(|tail| tail.split_once('"')) {
-                return MODES.iter().position(|mode| value.eq_ignore_ascii_case(mode));
-            }
-        }
-        None
     }
 
     fn controller_state(
@@ -1239,9 +1213,11 @@ mod app {
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => Err("请求已中断".into()),
             };
-            (app.current_mode, app.controller_error) = controller_state(app.current_mode, result);
-            if mode.is_some() {
-                complaint = app.controller_error.as_ref().map(|why| format!("模式切换失败：{why}"));
+            match result {
+                Err(why) if mode.is_some() => complaint = Some(format!("模式切换失败：{why}")),
+                result => {
+                    (app.current_mode, app.controller_error) = controller_state(app.current_mode, result);
+                }
             }
             app.controller = None;
         }
@@ -1258,9 +1234,9 @@ mod app {
                 }
             }
         }
-        if mode.is_none() || app.controller.is_none() {
+        if let Some(ui) = app.native.filter(|_| mode.is_none() || app.controller.is_none()) {
             let index = app.current_mode.unwrap_or(usize::MAX);
-            unsafe { SendMessageW(hwnd(app.mode), CB_SETCURSEL, index, 0) };
+            unsafe { SendMessageW(hwnd(ui.mode), CB_SETCURSEL, index, 0) };
         }
         complaint
     }
@@ -1293,8 +1269,11 @@ mod app {
                 let _ = restore_proxy(app);
             }
             let running = app.core.is_some() && !app.checking;
-            set_text(app.start, if app.checking { "取消校验" } else if running { "停止核心" } else { "启动核心" });
             if let Some(why) = poll_controller(app) { complaint.get_or_insert(why); }
+            let Some(ui) = app.native else {
+                return complaint.map(|why| (app.window, why));
+            };
+            set_text(ui.start, if app.checking { "取消校验" } else if running { "停止核心" } else { "启动核心" });
             let mut status = if app.checking {
                 "核心：正在校验配置".to_string()
             } else if running {
@@ -1309,23 +1288,23 @@ mod app {
             if !app.proxy_on && app.saved_proxy.is_some() { status.push_str("｜代理待恢复"); }
             if app.import.is_some() { status.push_str("｜正在下载订阅…"); }
             if force || status != app.last_status {
-                set_text(app.status, &status);
+                set_text(ui.status, &status);
                 app.last_status = status;
             }
             let tail = log_tail();
             if force || tail != app.last_log {
-                set_text(app.log, &tail.replace("\r\n", "\n").replace('\n', "\r\n"));
-                let end = unsafe { GetWindowTextLengthW(hwnd(app.log)) } as usize;
+                set_text(ui.log, &tail.replace("\r\n", "\n").replace('\n', "\r\n"));
+                let end = unsafe { GetWindowTextLengthW(hwnd(ui.log)) } as usize;
                 unsafe {
-                    SendMessageW(hwnd(app.log), EM_SETSEL, end, end as LPARAM);
-                    SendMessageW(hwnd(app.log), EM_SCROLLCARET, 0, 0);
+                    SendMessageW(hwnd(ui.log), EM_SETSEL, end, end as LPARAM);
+                    SendMessageW(hwnd(ui.log), EM_SCROLLCARET, 0, 0);
                 }
                 app.last_log = tail;
             }
             complaint.map(|why| (app.window, why))
         });
         if let Some((window, why)) = complaint {
-            message_box(window, &why, MB_OK | MB_ICONERROR);
+            report(window, why);
         }
     }
 
@@ -1353,7 +1332,7 @@ mod app {
     mod tests {
         use super::{
             base64_decode, controller_http_error, controller_state, geo_candidate, mode_status,
-            parse_mode, rewrite_runtime, seed_geo, subscription_content,
+            rewrite_runtime, seed_geo, subscription_content,
         };
         use std::fs;
         use std::time::SystemTime;
@@ -1449,12 +1428,6 @@ mod app {
             assert_eq!(subscription_content(wrapped.to_vec()).unwrap().as_slice(), plain);
             assert!(subscription_content(b"77u/PGh0bWw+YmFkPC9odG1sPg==".to_vec()).is_err());
             assert!(base64_decode("Y=Q=").is_none());
-        }
-
-        #[test]
-        fn current_mode_is_the_value_not_a_later_rule_string() {
-            assert_eq!(parse_mode(br#"{"mode":"Global","other":"rule"}"#), Some(1));
-            assert_eq!(parse_mode(br#"{"mode":"unknown","other":"direct"}"#), None);
         }
     }
 }

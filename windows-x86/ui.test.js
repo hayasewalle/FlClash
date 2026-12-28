@@ -1,0 +1,148 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const script = new vm.Script(fs.readFileSync(path.join(__dirname, 'ui/ui.js'), 'utf8'));
+
+function ui() {
+  const context = vm.createContext({document: {}});
+  script.runInContext(context);
+  return context;
+}
+
+test('delay thresholds distinguish missing, failed and measured probes', () => {
+  const {badge} = ui();
+  for (const [value, label, grade] of [
+    [undefined, '-', ''], [null, '超时', ''], [-1, '超时', ''], ['100', '超时', ''],
+    [0, '超时', ''], [1, '1 ms', 'fast'], [199, '199 ms', 'fast'], [200, '200 ms', 'medium'],
+    [499, '499 ms', 'medium'], [500, '500 ms', 'slow'],
+  ]) assert.deepEqual([...badge(value)], [label, grade]);
+});
+
+test('partial group replies replace missing delays without looking up inherited properties', () => {
+  const {groupDelays} = ui();
+  const members = ['UK', 'JP', 'toString', '__proto__'];
+  const results = JSON.parse('{"JP":89,"__proto__":101,"other":1}');
+  const delays = new Map(groupDelays(members, results));
+  assert.deepEqual([...delays.values()], [null, 89, null, 101]);
+  assert.deepEqual([...new Map(groupDelays(members, null)).values()], [null, null, null, null]);
+  assert.deepEqual([...new Map(groupDelays(['A', 'B'], {A:0, B:-1})).values()], [null, null]);
+});
+
+test('delay sorting is stable, unmeasured and failed nodes come last', () => {
+  const {byDelay} = ui();
+  const names = ['A', 'B', 'C', 'D', 'E', 'F'];
+  const delays = new Map([['B', null], ['C', 200], ['D', 10], ['E', 10], ['F', 0]]);
+  assert.deepEqual([...byDelay(names, delays)], ['D', 'E', 'C', 'A', 'B', 'F']);
+  assert.equal(names.join(''), 'ABCDEF');
+});
+
+function connected() {
+  const ctx = ui();
+  const notices = [];
+  ctx.notice = message => { if (message) notices.push(message); };
+  ctx.loadPage = ctx.renderGroups = ctx.renderStatus = () => {};
+  const group = {name:'choice', all:['A', 'B']};
+  const delays = vm.runInContext('state = {pid:42, running:true}; page = "proxies"; delays', ctx);
+  delays.set('A', 15);
+  delays.set('B', 23);
+  vm.runInContext('groups', ctx).push(group);
+  return {ctx, group, delays, notices};
+}
+
+test('rejected and failed group requests leave prior measurements intact and allow retry', () => {
+  const {ctx, group, delays, notices} = connected();
+  const busy = '已有请求正在处理，请稍后再试';
+  const failed = '服务暂不可用（HTTP 503）：upstream HTTP 504';
+  ctx.call = () => { throw new Error(busy); };
+  ctx.probe(group);
+  ctx.request = (_, args, done) => done(null, failed);
+  ctx.probe(group);
+  assert.deepEqual([...delays.values()], [15, 23]);
+  assert.deepEqual(notices, [busy, failed]);
+  assert.equal(vm.runInContext('testing.size + testingGroups.size', ctx), 0);
+  ctx.request = (_, args, done) => done({B:80});
+  ctx.probe(group);
+  assert.deepEqual([...delays.values()], [null, 80]);
+});
+
+test('a group HTTP 504 marks every member as timed out', () => {
+  const {ctx, group, delays} = connected();
+  ctx.request = (_, args, done) => done(null, '测速超时（HTTP 504）：all failed');
+  ctx.probe(group);
+  assert.deepEqual([...delays.values()], [null, null]);
+  assert.equal(vm.runInContext('testing.size + testingGroups.size', ctx), 0);
+});
+
+test('single probes report connection errors but show HTTP 504 only on the badge', () => {
+  const {ctx, group, delays, notices} = connected();
+  const failed = '连接失败';
+  ctx.request = (_, args, done) => done(null, failed);
+  ctx.probe(group, 'A');
+  assert.equal(delays.get('A'), 15);
+  ctx.request = (_, args, done) => done(null, '测速超时（HTTP 504）');
+  ctx.probe(group, 'A');
+  assert.deepEqual([...delays.values()], [null, 23]);
+  assert.deepEqual(notices, [failed]);
+  assert.equal(vm.runInContext('testing.size', ctx), 0);
+});
+
+test('failed group refresh keeps the list and does not request histories', () => {
+  const {ctx, group, notices} = connected();
+  const calls = [];
+  ctx.request = (method, args, done) => {
+    calls.push(method);
+    done(null, '连接失败');
+  };
+  ctx.loadGroups();
+  assert.deepEqual(calls, ['groups']);
+  assert.deepEqual(notices, ['连接失败']);
+  assert.equal(vm.runInContext('groups[0]', ctx), group);
+  assert.equal(vm.runInContext('groupsBusy', ctx), false);
+});
+
+test('automatic groups never send a selection and manual groups wait for controller confirmation', () => {
+  const ctx = ui();
+  const calls = [];
+  ctx.renderGroups = ctx.notice = () => {};
+  ctx.request = (...args) => calls.push(args);
+  const group = {name:'choice', selectable:false, now:'A'};
+  ctx.select(group, 'B');
+  assert.equal(calls.length, 0);
+  group.selectable = true;
+  ctx.select(group, 'B');
+  assert.equal(calls[0][0], 'select');
+  assert.equal(group.now, 'A');
+  calls[0][2]([{...group, now:'B'}]);
+  assert.equal(vm.runInContext('groups[0].now', ctx), 'B');
+});
+
+test('controller polling errors leave the current core and its pending probes intact', () => {
+  const {ctx, group, delays} = connected();
+  const polls = [
+    {pid:null, running:true, error:'请求已中断'},
+    {pid:42, running:true, error:'读取响应超时'},
+    {pid:42, running:true, events:[{id:1, data:99}]},
+  ];
+  ctx.call = method => method === 'poll' ? polls.shift() : null;
+  ctx.probe(group, 'A');
+  ctx.poll();
+  ctx.poll();
+  assert.equal(vm.runInContext('groups[0]', ctx), group);
+  assert.equal(vm.runInContext('testing.has("A") && pending.has(1)', ctx), true);
+  ctx.poll();
+  assert.deepEqual([...delays.values()], [99, 23]);
+  assert.equal(vm.runInContext('testing.size + pending.size', ctx), 0);
+});
+
+test('a core disconnect clears probes and discards a late result', () => {
+  const {ctx, group} = connected();
+  ctx.call = method => method === 'poll' ? {pid:null, events:[{id:1, data:99}]} : null;
+  ctx.probe(group, 'A');
+  assert.equal(vm.runInContext('testing.has("A")', ctx), true);
+  ctx.poll();
+  assert.equal(vm.runInContext('groups.length + testing.size + delays.size + pending.size', ctx), 0);
+});

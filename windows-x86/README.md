@@ -1,8 +1,20 @@
 # windows-x86 — FlClash32 原生外壳
 
-32 位 Windows 版的 GUI。Flutter 没有 ia32 桌面目标，官方界面编译不出来，所以这里是一个原生 Win32 窗口（Rust + windows-sys 0.61，只用系统控件，无 WebView/egui 等重依赖），驱动同目录的 Concord 核心 `concord.exe`。
+32 位 Windows 版的 GUI。Flutter 没有 ia32 桌面目标，官方界面编译不出来，所以这里用 Rust + windows-sys 0.61 驱动同目录的 Concord 核心 `concord.exe`。阶段 B 已实现经典 0.8.92 Material You 风格五页 MVP，仍待 Windows 构建与真机验证。
 
-## 功能
+`FlClash32.exe` 只从自身目录动态加载 `sciter.dll`；若 DLL 缺失、加载失败、API 不匹配、页面加载失败或初始化握手超时，回退到原来的 Win32 系统控件。仅从可信目录启动。HTML/CSS/JS 编入 EXE，资源回调只提供嵌入的样式表和脚本。脚本没有文件和套接字权限，不能指定控制器 URL、文件路径或命令。
+
+## 五页 UI
+
+- 仪表盘：启停核心、取消校验、切换模式（PATCH 后 GET 回读确认）、上传/下载速率和总量、内存、当前代理组与系统代理状态。未连接时不显示虚构的零流量。
+- 配置：停止核心后可选取 `profiles` 中已有文件、从 URL 导入订阅或通过原生文件对话框导入。启动时校验并应用所选文件，不热切换。订阅地址不写日志，仍按原外壳行为保存在本地 `state.txt`，请勿分享此文件。
+- 代理：展开组、选择 Selector/fixed 成员（PUT 后回读 `now` 确认）、单节点及整组测速、按延迟排序。自动组只可测速。低于 200 ms 为绿，200–499 ms 为黄，500 ms 起为红；失败或整组结果中缺席显示「超时」，未测显示「-」。测速参数 5 秒，HTTP 超时 13 秒。
+- 规则：只读列表，按类型、内容、目标或序号搜索，每页 60 条，刷新更新命中数。
+- 工具：开关系统代理、查看 `core.log` 末尾 16 KiB 和版本信息、打开配置目录。
+
+控制器固定为 `127.0.0.1:9090`，Rust 在工作线程核验监听进程并通过 WinINet 直连，UI 线程经 `Window.this.xcall` 白名单轮询结果。两个界面共用进程、代理快照、导入和模式状态。
+
+## 共用功能
 
 - 订阅链接导入：WinINET 下载（HTTPS 走系统证书库），自动解码封装为 base64 的 YAML，普通 UTF-8 YAML 原样保存到 `%APPDATA%\FlClash32\profiles\subscription.yaml`
 - 本地配置导入：文件选择框，复制到 `%APPDATA%\FlClash32\profiles\`，原文件不动
@@ -18,7 +30,7 @@
 
 ## 局限
 
-- 功能子集：无节点列表/测速/连接视图/流量图/TUN 开关，见根目录 `README_X86.md`
+- 原生回退界面不含代理组、测速、流量和规则页。两个界面均不提供 TUN、WebDAV、按应用代理、规则编辑、自定义覆写、Tailscale 控件或自动更新。
 - 订阅下载和控制器请求在后台执行，结果由窗口定时器处理；校验配置时可以点“取消校验”。
 
 ## 构建
@@ -26,7 +38,14 @@
 ```powershell
 rustup target add i686-pc-windows-msvc
 $env:CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-cpu=pentium4"
+cargo test --target i686-pc-windows-msvc
+node --test ui.test.js
 cargo build --release --target i686-pc-windows-msvc
+python fetch_sciter.py target/i686-pc-windows-msvc/release
 ```
 
-产物 `target/i686-pc-windows-msvc/release/FlClash32.exe`（PE32 i386，SSE2 基线，Xeon E5 全系可跑）。完整打包（核心 + helper + 外壳 + PE 校验）见 `.github/workflows/windows-x86.yml`。
+产物 `target/i686-pc-windows-msvc/release/FlClash32.exe`（PE32 i386，SSE2 基线）。完整打包（核心 + helper + 外壳 + PE 校验）见 `.github/workflows/windows-x86.yml`。
+
+Win7 目标、验证范围与验收项见 [WIN7.md](WIN7.md)。两个 workflow 都从 [c-smile/sciter-js-sdk](https://github.com/c-smile/sciter-js-sdk/tree/e3f9580f25a2ca09eca8b7a725c0af7ec4e80f54) 固定提交 `e3f9580f25a2ca09eca8b7a725c0af7ec4e80f54` 下载 `bin/windows/x32/sciter.dll`（4.4.8.34.9361，API v9，SHA-256 `08ea16fb3f0889a42a7d6654e8bb1332f248c115a82195bfa5e27eed7ec26687`）及 SDK 许可文本。下载、哈希、PE32、子系统版本或 Win7 导入检查失败均中止打包。
+
+This Application uses Sciter Engine (http://sciter.com/), copyright Terra Informatica Software, Inc.
