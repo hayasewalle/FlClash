@@ -112,3 +112,61 @@ index 7e773e2..600fcbc 100644
    "aarch64-unknown-linux-gnu",
    "x86_64-unknown-linux-gnu",
  ]
+diff --git a/crates/config/src/proxy/parse.rs b/crates/config/src/proxy/parse.rs
+index 1285e31..3fcce2b 100644
+--- a/crates/config/src/proxy/parse.rs
++++ b/crates/config/src/proxy/parse.rs
+@@ -972,10 +972,7 @@ mod tests {
+             (
+                 json!({"name": "w", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto",
+                        "network": "ws", "ws-path": "/p", "ws-headers": {"Host": "h"}}),
+-                vec![
+-                    "ws-path is ignored: it was removed. WebSocket uses ws-opts.path",
+-                    "ws-headers is ignored: it was removed. WebSocket uses ws-opts.headers",
+-                ],
++                vec![],
+             ),
+             (
+                 json!({"name": "s", "type": "snell", "server": "x", "port": 1, "psk": "k", "version": 4,
+diff --git a/crates/config/src/proxy/parse/transport.rs b/crates/config/src/proxy/parse/transport.rs
+index 0f18e08..413de6d 100644
+--- a/crates/config/src/proxy/parse/transport.rs
++++ b/crates/config/src/proxy/parse/transport.rs
+@@ -50,6 +50,18 @@ fn ws_opts(f: &mut Fields<'_>, upgrade: bool) -> R<WsOpts> {
+         out.v2ray_http_upgrade = o.boolean("v2ray-http-upgrade")?;
+         out.v2ray_http_upgrade_fast_open = o.boolean("v2ray-http-upgrade-fast-open")?;
+     }
++    // Legacy Clash/CFW subscriptions carry ws-path/ws-headers at the top
++    // level; honour them as fallbacks so those nodes keep working.
++    if out.path.is_empty() {
++        out.path = f.string("ws-path")?;
++    } else {
++        f.has("ws-path");
++    }
++    if out.headers.is_empty() {
++        out.headers = headers(f, "ws-headers")?;
++    } else {
++        f.has("ws-headers");
++    }
+     out.v2ray_http_upgrade |= upgrade;
+     Ok(out)
+ }
+@@ -153,11 +165,13 @@ pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities)
+         f.has(key);
+     }
+     let transport = network_transport(f, network, caps)?;
+-    f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
+-    f.ignore(
+-        "ws-headers",
+-        "it was removed. WebSocket uses ws-opts.headers",
+-    );
++    if !matches!(network.to_ascii_lowercase().as_str(), "ws" | "httpupgrade") {
++        f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
++        f.ignore(
++            "ws-headers",
++            "it was removed. WebSocket uses ws-opts.headers",
++        );
++    }
+     Ok(transport)
+ }
+ 

@@ -87,5 +87,5 @@ svg { background: transparent; }
 #logs { margin: 14dip 0 0; background: #efeff6; height: 180dip; overflow: auto; padding: 12dip; border-radius: 12dip; font: 12dip Consolas, monospace; }
 .credit { margin-top: 8dip; }
 #notice { background: #ffdad7; color: #85211f; border-radius: 16dip; padding: 10dip 16dip; margin-bottom: 12dip; }
-#message { max-height: 90dip; white-space: pre-wrap; overflow-y: auto; word-wrap: break-word; }
+#message { color: #85211f; white-space: pre-wrap; word-wrap: break-word; vertical-align: middle; }
 #notice button { background: transparent; color: #85211f; }
