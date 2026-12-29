@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   GO_VERSION: '1.27.3'
@@ -38,9 +38,10 @@ jobs:
         run: git config --global core.longpaths true
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Apply the Concord i686 patch
         shell: bash
@@ -75,6 +76,8 @@ jobs:
 
       - name: Fetch and validate MetaCubeX geo data
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python windows-x86/fetch_geo.py "$env:RUNNER_TEMP/geo"
           if ($LASTEXITCODE -ne 0) { throw 'Geo data download or validation failed' }
@@ -88,7 +91,7 @@ jobs:
           echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -128,7 +131,7 @@ jobs:
           rustc +$env:RUST_TOOLCHAIN --version
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-x86
           workspaces: |
@@ -147,10 +150,28 @@ jobs:
             Set-Content "$env:RUNNER_TEMP/concord-build.jsonl"
           if ($LASTEXITCODE -ne 0) { throw "Concord cargo build failed ($LASTEXITCODE)" }
 
+      # Same injection as the Win7 workflow: the helper embeds the packaged
+      # core's name and SHA-256 and refuses any other core at install/run.
+      # CORE_LIBRARY names the tsnet DLL only when this core build produced
+      # one; the assemble step hash-checks it before packaging.
       - name: Build helper (i686)
+        shell: pwsh
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
-        run: cargo build --release --locked --manifest-path services/helper/Cargo.toml --target ${{ env.TARGET }} --features windows-service
+          CORE_NAME: concord.exe
+        run: |
+          $env:CORE_SHA256 = (Get-FileHash -Algorithm SHA256 "concord/target/$env:TARGET/release/concord.exe").Hash.ToLowerInvariant()
+          $tsnet = Get-ChildItem "concord/target/$env:TARGET/release/build" -Recurse -Filter concord_tsnet.dll -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          $env:CORE_LIBRARY = if ($tsnet) { 'concord_tsnet.dll' } else { '' }
+          cargo build --release --locked --manifest-path services/helper/Cargo.toml --target $env:TARGET --features windows-service
+          if ($LASTEXITCODE -ne 0) { throw "helper cargo build failed ($LASTEXITCODE)" }
+
+      # No --locked here yet: windows-x86/Cargo.lock is not checked in
+      # (see the note at the top of windows-x86/Cargo.toml).
+      - name: Test FlClash32 shell (i686)
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        run: cargo test --manifest-path windows-x86/Cargo.toml --target ${{ env.TARGET }}
 
       - name: Build FlClash32 shell (i686)
         env:
@@ -194,7 +215,17 @@ jobs:
           }
           if ($tsnet) {
             Copy-Item -LiteralPath $tsnet[0].FullName -Destination $out
-            Write-Host "concord_tsnet.dll included (Tailscale built for 386)"
+            # The core pins the tsnet DLL's SHA-256 at build time and loads
+            # only matching bytes. A cache-restored DLL that is not the one
+            # this concord.exe pins must fail packaging, not ship broken.
+            $dllHash = (Get-FileHash -Algorithm SHA256 "$out/concord_tsnet.dll").Hash.ToLowerInvariant()
+            $latin1 = [Text.Encoding]::GetEncoding(28591)
+            $coreText = $latin1.GetString([IO.File]::ReadAllBytes("$out/concord.exe"))
+            $rawHash = $latin1.GetString([Convert]::FromHexString($dllHash))
+            if (-not ($coreText.Contains($dllHash) -or $coreText.Contains($dllHash.ToUpperInvariant()) -or $coreText.Contains($rawHash))) {
+              throw "concord_tsnet.dll sha256 $dllHash is not pinned in concord.exe; refusing to package a cache mismatch"
+            }
+            Write-Host "concord_tsnet.dll included, sha256 $dllHash matches the hash pinned in concord.exe"
           } else {
             Write-Warning "concord_tsnet.dll not produced; package ships without Tailscale"
           }
@@ -252,6 +283,34 @@ jobs:
       - name: Verify Sciter PE32, subsystem and Windows 7 imports
         run: python windows-x86/verify_win7.py --sciter-only
 
+      # Loader smoke: proves the packaged i686 binaries start and resolve
+      # imports on the runner (x64 WoW64, not a Win7 boot test). helper has
+      # no --version; its unknown-command error proves main() ran instead
+      # of the loader failing with 0xc0000139/0xc0000135.
+      - name: Smoke packaged concord and helper
+        shell: pwsh
+        run: |
+          function Invoke-Smoke($exe, $arguments) {
+            $out = "$env:RUNNER_TEMP/smoke-out.txt"; $err = "$env:RUNNER_TEMP/smoke-err.txt"
+            $p = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru `
+              -RedirectStandardOutput $out -RedirectStandardError $err
+            $null = $p.Handle
+            if (-not $p.WaitForExit(20000)) { $p.Kill(); throw "$exe $arguments timed out" }
+            $text = (Get-Content $out, $err -Raw -ErrorAction SilentlyContinue) -join "`n"
+            Write-Host "$exe $arguments -> exit $($p.ExitCode)`n$text"
+            return @($p.ExitCode, $text)
+          }
+          $concordOk = $false
+          foreach ($flag in '-v', '--version', '-h', '--help') {
+            $code, $text = Invoke-Smoke 'dist/FlClash32/concord.exe' @($flag)
+            if ($code -eq 0 -and $text.Trim()) { $concordOk = $true; break }
+          }
+          if (-not $concordOk) { throw 'concord.exe version/help smoke failed' }
+          $code, $text = Invoke-Smoke 'dist/FlClash32/helper.exe' @('--version')
+          if ($code -in -1073741511, -1073741515 -or $text -notmatch 'unknown|Error') {
+            throw "helper.exe smoke failed (exit $code); loader or entry point broken"
+          }
+
       - name: Zip
         id: zip
         shell: pwsh
@@ -266,16 +325,32 @@ jobs:
           "path=$zip" >> $env:GITHUB_OUTPUT
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: FlClash-windows-x86
           path: ${{ steps.zip.outputs.path }}
           if-no-files-found: error
           overwrite: true
 
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+
+  # The only job with a write token; the build job above stays read-only
+  # and hands the zip over as an artifact.
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows-x86
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          files: ${{ steps.zip.outputs.path }}
+          name: FlClash-windows-x86
+          path: dist
+
+      - name: Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: dist/*.zip
           fail_on_unmatched_files: true
