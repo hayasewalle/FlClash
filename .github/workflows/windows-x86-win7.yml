@@ -32,7 +32,7 @@ jobs:
           git config --global core.autocrlf false
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
@@ -68,6 +68,8 @@ jobs:
 
       - name: Fetch and validate MetaCubeX geo data
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python windows-x86/fetch_geo.py "$env:RUNNER_TEMP/geo"
           if ($LASTEXITCODE -ne 0) { throw 'Geo data download or validation failed' }
@@ -110,7 +112,7 @@ jobs:
           }
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-x86-win7
           cache-targets: false
@@ -174,6 +176,11 @@ jobs:
             -- -C 'link-arg=/SUBSYSTEM:CONSOLE,6.01'
           if ($LASTEXITCODE -ne 0) { throw "helper cargo build failed ($LASTEXITCODE)" }
 
+      # No --locked here yet: windows-x86/Cargo.lock is not checked in
+      # (see the note at the top of windows-x86/Cargo.toml).
+      - name: Test FlClash32 shell (i686 Win7)
+        run: cargo test --manifest-path windows-x86/Cargo.toml --target ${{ env.TARGET }} -Z build-std
+
       - name: Build FlClash32 shell (i686 Win7)
         shell: pwsh
         run: |
@@ -211,6 +218,34 @@ jobs:
       - name: Verify PE32 i386 and Windows 7 imports
         run: python windows-x86/verify_win7.py
 
+      # Loader smoke: proves the packaged i686 binaries start and resolve
+      # imports on the runner (x64 WoW64, not a Win7 boot test). helper has
+      # no --version; its unknown-command error proves main() ran instead
+      # of the loader failing with 0xc0000139/0xc0000135.
+      - name: Smoke packaged concord and helper
+        shell: pwsh
+        run: |
+          function Invoke-Smoke($exe, $arguments) {
+            $out = "$env:RUNNER_TEMP/smoke-out.txt"; $err = "$env:RUNNER_TEMP/smoke-err.txt"
+            $p = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru `
+              -RedirectStandardOutput $out -RedirectStandardError $err
+            $null = $p.Handle
+            if (-not $p.WaitForExit(20000)) { $p.Kill(); throw "$exe $arguments timed out" }
+            $text = (Get-Content $out, $err -Raw -ErrorAction SilentlyContinue) -join "`n"
+            Write-Host "$exe $arguments -> exit $($p.ExitCode)`n$text"
+            return @($p.ExitCode, $text)
+          }
+          $concordOk = $false
+          foreach ($flag in '-v', '--version', '-h', '--help') {
+            $code, $text = Invoke-Smoke 'dist/FlClash32/concord.exe' @($flag)
+            if ($code -eq 0 -and $text.Trim()) { $concordOk = $true; break }
+          }
+          if (-not $concordOk) { throw 'concord.exe version/help smoke failed' }
+          $code, $text = Invoke-Smoke 'dist/FlClash32/helper.exe' @('--version')
+          if ($code -in -1073741511, -1073741515 -or $text -notmatch 'unknown|Error') {
+            throw "helper.exe smoke failed (exit $code); loader or entry point broken"
+          }
+
       - name: Zip
         id: zip
         shell: pwsh
@@ -222,7 +257,7 @@ jobs:
           "path=$zip" >> $env:GITHUB_OUTPUT
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: FlClash-windows-x86-win7
           path: ${{ steps.zip.outputs.path }}
