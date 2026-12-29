@@ -5,12 +5,44 @@ use serde_json::Value;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const CONTROLLER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9090));
 const CONNECT: Duration = Duration::from_secs(2);
 pub const NORMAL: Duration = Duration::from_secs(5);
 pub const PROBE: Duration = Duration::from_millis(DELAY_MS as u64 + 8000);
+
+pub fn group_probe_timeout(members: usize) -> Duration {
+    let extra = Duration::from_millis(250 * members.min(668) as u64);
+    (PROBE + extra).min(Duration::from_secs(180))
+}
+
+static SECRET: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_controller_secret(secret: Option<&str>) -> bool {
+    let value = match secret {
+        None => None,
+        Some(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
+            Some(text.to_string())
+        }
+        Some(_) => return false,
+    };
+    match SECRET.lock() {
+        Ok(mut slot) => { *slot = value; true }
+        Err(_) => false,
+    }
+}
+
+fn controller_secret() -> Option<String> {
+    SECRET.lock().ok().and_then(|slot| slot.clone())
+}
+
+fn authorization(secret: &Option<String>) -> String {
+    secret.as_ref()
+        .map(|text| format!("Authorization: Bearer {text}\r\n"))
+        .unwrap_or_default()
+}
 
 #[derive(Debug)]
 enum Failure {
@@ -51,9 +83,14 @@ impl Failure {
     }
 }
 
-fn request<T>(verb: &str, path: &str, mut attempt: impl FnMut() -> Result<T, Failure>) -> Result<T, String> {
+fn request<T>(
+    verb: &str,
+    path: &str,
+    retry: bool,
+    mut attempt: impl FnMut() -> Result<T, Failure>,
+) -> Result<T, String> {
     let result = match attempt() {
-        Err(error) if verb == "GET" && error.retryable() => {
+        Err(error) if retry && verb == "GET" && error.retryable() => {
             std::thread::sleep(Duration::from_millis(300));
             attempt()
         }
@@ -81,11 +118,12 @@ impl Read for ResponseSocket {
 pub struct Client<F> {
     address: SocketAddr,
     owns_listener: F,
+    secret: Option<String>,
 }
 
 impl<F: Fn(u16) -> bool> Client<F> {
     pub fn new(owns_listener: F) -> Self {
-        Self { address: CONTROLLER, owns_listener }
+        Self { address: CONTROLLER, owns_listener, secret: controller_secret() }
     }
 
     fn send<T>(
@@ -94,9 +132,10 @@ impl<F: Fn(u16) -> bool> Client<F> {
         path: &str,
         body: &str,
         timeout: Option<Duration>,
+        retry: bool,
         read: impl Fn(&mut dyn Read) -> Result<T, Failure>,
     ) -> Result<T, String> {
-        request(verb, path, || {
+        request(verb, path, retry, || {
             if !(self.owns_listener)(self.address.port()) {
                 return Err(Failure::Message("核心尚未监听控制端口，或端口已被其他程序占用".into()));
             }
@@ -109,9 +148,9 @@ impl<F: Fn(u16) -> bool> Client<F> {
                 return Err(Failure::Message("核心已停止或控制端口已更换".into()));
             }
             let message = format!(
-                "{verb} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
+                "{verb} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{}\
                  Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                self.address, body.len(),
+                self.address, authorization(&self.secret), body.len(),
             );
             stream.write_all(message.as_bytes())?;
             let socket = ResponseSocket { stream, deadline: timeout.map(|t| Instant::now() + t) };
@@ -129,18 +168,37 @@ impl<F: Fn(u16) -> bool> Client<F> {
         timeout: Duration,
         decode: impl Fn(Value) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.get_retry(path, timeout, true, decode)
+    }
+
+    pub fn get_no_retry<T>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        decode: impl Fn(Value) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.get_retry(path, timeout, false, decode)
+    }
+
+    fn get_retry<T>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        retry: bool,
+        decode: impl Fn(Value) -> Result<T, String>,
+    ) -> Result<T, String> {
         let limit = if path == "/configs" { 1024 * 1024 } else { 16 * 1024 * 1024 };
-        self.send("GET", path, "", Some(timeout), |body| {
+        self.send("GET", path, "", Some(timeout), retry, |body| {
             decode(read_json(body, limit)?).map_err(Failure::Message)
         })
     }
 
     pub fn update(&self, verb: &str, path: &str, body: Value) -> Result<(), String> {
-        self.send(verb, path, &body.to_string(), Some(NORMAL), |_| Ok(()))
+        self.send(verb, path, &body.to_string(), Some(NORMAL), false, |_| Ok(()))
     }
 
     pub fn feed(&self, path: &str, keys: &[&str], tx: &SyncSender<(Instant, Value)>) -> Result<(), String> {
-        self.send("GET", path, "", None, |body| read_frames(body, keys, tx))
+        self.send("GET", path, "", None, true, |body| read_frames(body, keys, tx))
     }
 }
 
@@ -215,11 +273,47 @@ mod tests {
 
     #[test]
     fn request_errors_name_the_path() {
-        let result: Result<(), String> = request("PUT", "/proxies/G", || {
+        let result: Result<(), String> = request("PUT", "/proxies/G", true, || {
             Err(Failure::from(io::Error::from_raw_os_error(10061)))
         });
         let message = result.unwrap_err();
         assert!(message.starts_with("/proxies/G："), "{message}");
         assert!(message.contains("10061"), "{message}");
+    }
+
+    #[test]
+    fn probe_gets_are_not_retried_but_plain_gets_are() {
+        for (retry, expected) in [(false, 1), (true, 2)] {
+            let mut attempts = 0;
+            let result: Result<(), String> = request("GET", "/group/G/delay", retry, || {
+                attempts += 1;
+                Err(Failure::from(io::Error::from_raw_os_error(10060)))
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[test]
+    fn group_deadline_scales_with_members_and_caps() {
+        assert_eq!(group_probe_timeout(0), PROBE);
+        assert!(group_probe_timeout(40) > group_probe_timeout(4));
+        assert_eq!(group_probe_timeout(40), PROBE + Duration::from_secs(10));
+        assert_eq!(group_probe_timeout(100_000), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn secret_becomes_a_bearer_header_and_controls_are_rejected() {
+        assert_eq!(authorization(&None), "");
+        assert_eq!(
+            authorization(&Some("abc".into())),
+            "Authorization: Bearer abc\r\n"
+        );
+        assert!(!set_controller_secret(Some("bad\r\nInjected: 1")));
+        assert!(!set_controller_secret(Some("")));
+        assert!(set_controller_secret(Some("abc")));
+        assert_eq!(controller_secret().as_deref(), Some("abc"));
+        assert!(set_controller_secret(None));
+        assert_eq!(controller_secret(), None);
     }
 }

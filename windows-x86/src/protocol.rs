@@ -30,11 +30,21 @@ pub fn groups(data: Value) -> Result<Value, String> {
         let (Some(name), Some(kind), Some(all)) = (
             group["name"].as_str(), group["type"].as_str(), group["all"].as_array(),
         ) else { continue };
-        if group["hidden"] == true || name.is_empty() { continue; }
-        let selectable = kind.eq_ignore_ascii_case("selector") || kind.eq_ignore_ascii_case("fixed");
+        let hidden = group["hidden"] == true;
+        if name.is_empty() || (hidden && name != "GLOBAL") { continue; }
+        let selectable = ["selector", "urltest", "fallback"]
+            .iter().any(|item| kind.eq_ignore_ascii_case(item));
+        let expected = match &group["expectedStatus"] {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => String::new(),
+        };
         groups.push(json!({
-            "name": name, "type": kind, "selectable": selectable,
+            "name": name, "type": kind, "selectable": selectable, "hidden": hidden,
             "now": group["now"].as_str().unwrap_or_default(),
+            "fixed": group["fixed"].as_str().unwrap_or_default(),
+            "testUrl": group["testUrl"].as_str().unwrap_or_default(),
+            "expectedStatus": expected,
             "all": all.iter().filter_map(Value::as_str).collect::<Vec<_>>(),
         }));
     }
@@ -99,13 +109,25 @@ mod tests {
     fn incomplete_members_and_histories_are_not_fabricated() {
         let groups = groups(json!({"proxies": [null,
             {"name":"A", "type":"Selector", "all":["B",42]},
-            {"name":"B", "type":"URLTest", "all":[]},
-            {"name":"C", "type":"fixed", "all":[], "hidden":true}
+            {"name":"B", "type":"URLTest", "all":[], "fixed":"B1",
+             "testUrl":"https://example.com/204", "expectedStatus":"200-204"},
+            {"name":"C", "type":"Fallback", "all":[]},
+            {"name":"D", "type":"LoadBalance", "all":[]},
+            {"name":"E", "type":"Selector", "all":[], "hidden":true},
+            {"name":"GLOBAL", "type":"Selector", "all":["A"], "hidden":true}
         ]})).unwrap();
-        assert_eq!(groups.as_array().unwrap().len(), 2);
+        assert_eq!(groups.as_array().unwrap().len(), 5);
         assert_eq!(groups[0]["all"], json!(["B"]));
         assert_eq!(groups[0]["selectable"], true);
-        assert_eq!(groups[1]["selectable"], false);
+        assert_eq!(groups[1]["selectable"], true);
+        assert_eq!(groups[1]["fixed"], "B1");
+        assert_eq!(groups[1]["testUrl"], "https://example.com/204");
+        assert_eq!(groups[1]["expectedStatus"], "200-204");
+        assert_eq!(groups[2]["selectable"], true);
+        assert_eq!(groups[3]["selectable"], false);
+        assert_eq!(groups[4]["name"], "GLOBAL");
+        assert_eq!(groups[4]["hidden"], true);
+        assert_eq!(groups[4]["selectable"], true);
         let delays = histories(json!({"proxies": {
             "A":{"history":[{"delay":3},{"delay":200}]},
             "B":{"history":[]}, "C":{"history":[{"delay":0}]}

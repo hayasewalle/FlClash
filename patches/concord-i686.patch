@@ -34,6 +34,2053 @@ index 0000000..3cf663d
 +# for i686-pc-windows-msvc, so only the runtime library needs pinning, as on x64.
 +set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
 +set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+diff --git a/crates/config/src/group.rs b/crates/config/src/group.rs
+index 83f0532..e83644f 100644
+--- a/crates/config/src/group.rs
++++ b/crates/config/src/group.rs
+@@ -100,6 +100,10 @@ pub struct GroupDef {
+     /// Keys a group does not have, which mihomo logs and drops.
+     pub ignored: Vec<Ignored>,
+     pub builtin_global: bool,
++    /// Why this group is refused rather than loaded as written: an unknown type or a
++    /// filter that does not compile. The group keeps its name so references resolve,
++    /// and connections through it are refused.
++    pub unsupported: Option<String>,
+ }
+ 
+ fn format_error() -> ConfigError {
+@@ -186,8 +190,12 @@ fn read_smart(def: &mut GroupDef, f: &mut Fields<'_>) -> Result<()> {
+ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)> {
+     let mut f = Fields::tracked(map, false);
+     let name = f.string("name").map_err(|_| format_error())?;
+-    let type_name = f.string("type").map_err(|_| format_error())?;
+-    if name.is_empty() || type_name.is_empty() {
++    let type_name = f
++        .string("type")
++        .map_err(|_| format_error())?
++        .trim()
++        .to_ascii_lowercase();
++    if name.is_empty() {
+         return Err(format_error());
+     }
+     let decode = |err: ConfigError| ConfigError::new(format!("format error: {name}: {err}"));
+@@ -238,11 +246,19 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
+         "load-balance" => GroupKind::LoadBalance,
+         "smart" => GroupKind::Smart,
+         "relay" => {
+-            return Err(ConfigError::new(format!(
++            def.unsupported = Some(format!(
+                 "unsupported type: The group [{name}] with relay type was removed, please using dialer-proxy instead"
+-            )));
++            ));
++            GroupKind::Select
++        }
++        "" => {
++            def.unsupported = Some("missing type".to_string());
++            GroupKind::Select
++        }
++        other => {
++            def.unsupported = Some(format!("unsupported type: {other}"));
++            GroupKind::Select
+         }
+-        other => return Err(ConfigError::new(format!("unsupported type: {other}"))),
+     };
+     match def.kind {
+         GroupKind::UrlTest => {
+@@ -277,12 +293,21 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
+         }
+         GroupKind::Fallback => {}
+     }
+-    let include = def
+-        .compile_filter()
+-        .map_err(|err| ConfigError::new(format!("{name}: filter: {err}")))?;
++    let include = match def.compile_filter() {
++        Ok(include) => include,
++        Err(err) => {
++            def.unsupported
++                .get_or_insert_with(|| format!("{name}: filter: {err}"));
++            def.filter.clear();
++            None
++        }
++    };
+     if !def.exclude_filter.is_empty() {
+-        filter::validate(&def.exclude_filter)
+-            .map_err(|err| ConfigError::new(format!("{name}: exclude-filter: {err}")))?;
++        if let Err(err) = filter::validate(&def.exclude_filter) {
++            def.unsupported
++                .get_or_insert_with(|| format!("{name}: exclude-filter: {err}"));
++            def.exclude_filter.clear();
++        }
+     }
+     parse_unsigned_ranges::<u16>(&def.expected_status)
+         .map_err(|err| ConfigError::new(format!("{name}: {err}")))?;
+@@ -438,10 +463,18 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn relay_and_unknown_types_are_rejected() {
+-        let err = group(json!({"name": "r", "type": "relay", "proxies": ["a"]})).unwrap_err();
+-        assert!(err.message().contains("relay type was removed"), "{err}");
+-        assert!(group(json!({"name": "r", "type": "magic"})).is_err());
++    fn relay_and_unknown_types_are_set_aside() {
++        let def = group(json!({"name": "r", "type": "relay", "proxies": ["a"]})).unwrap();
++        assert!(
++            def.unsupported
++                .as_deref()
++                .is_some_and(|why| why.contains("relay type was removed")),
++            "{def:?}"
++        );
++        let def = group(json!({"name": "r", "type": "Magic"})).unwrap();
++        assert!(def.unsupported.is_some(), "{def:?}");
++        let def = group(json!({"name": "r", "type": "SELECT", "proxies": ["a"]})).unwrap();
++        assert!(def.unsupported.is_none() && def.kind == GroupKind::Select);
+         assert_eq!(
+             group(json!({"type": "select"})).unwrap_err().message(),
+             "format error"
+@@ -459,15 +492,20 @@ mod tests {
+             message(json!({"name": "g", "type": "select", "use-position": {"p": "x"}})),
+             "format error: g: use-position.p is not an int"
+         );
++        let def = group(json!({"name": "g", "type": "select", "exclude-filter": "(abc"})).unwrap();
+         assert!(
+-            message(json!({"name": "g", "type": "select", "exclude-filter": "(abc"}))
+-                .starts_with("g: exclude-filter: ")
++            def.unsupported
++                .as_deref()
++                .is_some_and(|why| why.starts_with("g: exclude-filter: ")),
++            "{def:?}"
+         );
++        assert!(def.exclude_filter.is_empty());
+     }
+ 
+     #[test]
+     fn bad_filters_and_statuses_are_rejected() {
+-        assert!(group(json!({"name": "g", "type": "select", "filter": "(abc"})).is_err());
++        let def = group(json!({"name": "g", "type": "select", "filter": "(abc"})).unwrap();
++        assert!(def.unsupported.is_some() && def.filter.is_empty(), "{def:?}");
+         assert!(group(json!({"name": "g", "type": "select", "expected-status": "20x"})).is_err());
+         assert!(
+             group(json!({"name": "g", "type": "select", "expected-status": "200/302"})).is_ok()
+diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
+index 50a21ca..2c48473 100644
+--- a/crates/config/src/keys.rs
++++ b/crates/config/src/keys.rs
+@@ -179,6 +179,7 @@ pub const TOP_T1: &[&str] = &[
+     "external-controller-cors",
+     "external-ui",
+     "external-ui-name",
++    "global-client-fingerprint",
+     "bind-address",
+     "lan-allowed-ips",
+     "lan-disallowed-ips",
+@@ -204,7 +205,6 @@ pub const TOP_T2: &[&str] = &[
+     "external-controller-routing-mark",
+     "external-ui-url",
+     "external-doh-server",
+-    "global-client-fingerprint",
+     "lgbm-auto-update",
+     "lgbm-update-interval",
+     "lgbm-url",
+diff --git a/crates/config/src/lenient.rs b/crates/config/src/lenient.rs
+index b4c8504..584491f 100644
+--- a/crates/config/src/lenient.rs
++++ b/crates/config/src/lenient.rs
+@@ -190,7 +190,14 @@ fn reads_as_prefix(value: &Value) -> bool {
+ struct Field<'a> {
+     original: &'a str,
+     value: &'a Value,
+-    read: Cell<bool>,
++    read: Rc<Cell<bool>>,
++}
++
++/// A sub-map a tracked root asked to have reported: its path and each key's read flag, shared
++/// with the sub-map's own fields so reads after registration still count.
++struct SubKeys {
++    path: String,
++    keys: Vec<(String, Rc<Cell<bool>>)>,
+ }
+ 
+ pub struct Fields<'a> {
+@@ -202,6 +209,10 @@ pub struct Fields<'a> {
+     platform: Platform,
+     /// Shared with the fields of every sub-map, so a note from one reaches the caller.
+     ignored: Rc<RefCell<Vec<Ignored>>>,
++    /// Whether sub-maps register for the unknown-key report; only a proxy node opts in, as a
++    /// provider `override` or a header map holds keys this reader never enumerates.
++    report_subs: bool,
++    subs: Rc<RefCell<Vec<SubKeys>>>,
+ }
+ 
+ impl<'a> Fields<'a> {
+@@ -231,7 +242,7 @@ impl<'a> Fields<'a> {
+                 folded.entry(key).or_insert(Field {
+                     original,
+                     value,
+-                    read: Cell::new(false),
++                    read: Rc::new(Cell::new(false)),
+                 });
+             }
+             folded
+@@ -244,9 +255,47 @@ impl<'a> Fields<'a> {
+             replace_underscore,
+             platform: Platform::TARGET,
+             ignored: Rc::default(),
++            report_subs: false,
++            subs: Rc::default(),
+         }
+     }
+ 
++    /// Reports keys no reader touched in this map's sub-maps too, at `note_unknown`.
++    pub(crate) fn report_sub_unknown(&mut self) {
++        self.report_subs = true;
++    }
++
++    fn register_sub(&self, sub: &Fields<'_>) {
++        if !self.report_subs {
++            return;
++        }
++        if let Some(folded) = &sub.folded {
++            self.subs.borrow_mut().push(SubKeys {
++                path: sub.path.clone(),
++                keys: folded
++                    .values()
++                    .map(|field| (field.original.to_string(), field.read.clone()))
++                    .collect(),
++            });
++        }
++    }
++
++    /// Fields for a map inside a list in this one, sharing its report.
++    pub(crate) fn child<'b>(
++        &self,
++        map: &'b Map,
++        path: &str,
++        replace_underscore: bool,
++    ) -> Fields<'b> {
++        let mut child = Fields::build(map, path, replace_underscore, self.report_subs);
++        child.platform = self.platform;
++        child.ignored = self.ignored.clone();
++        child.report_subs = self.report_subs;
++        child.subs = self.subs.clone();
++        self.register_sub(&child);
++        child
++    }
++
+     pub fn on(mut self, platform: Platform) -> Self {
+         self.platform = platform;
+         self
+@@ -530,9 +579,17 @@ impl<'a> Fields<'a> {
+         match self.lookup(key) {
+             None => Ok(None),
+             Some(Value::Object(map)) => {
+-                let mut sub = Fields::new(map, &self.name(key), self.replace_underscore);
++                let mut sub = Fields::build(
++                    map,
++                    &self.name(key),
++                    self.replace_underscore,
++                    self.report_subs,
++                );
+                 sub.platform = self.platform;
+                 sub.ignored = self.ignored.clone();
++                sub.report_subs = self.report_subs;
++                sub.subs = self.subs.clone();
++                self.register_sub(&sub);
+                 Ok(Some(sub))
+             }
+             Some(other) => Err(ConfigError::new(format!(
+@@ -626,6 +683,17 @@ impl<'a> Fields<'a> {
+                 );
+             }
+         }
++        for sub in self.subs.borrow_mut().drain(..) {
++            for (original, read) in sub.keys {
++                if !read.get() {
++                    self.note(
++                        Kind::Info("unknown_key"),
++                        &format!("{}.{original}", sub.path),
++                        "unknown key".into(),
++                    );
++                }
++            }
++        }
+     }
+ 
+     pub fn take_ignored(&mut self) -> Vec<Ignored> {
+diff --git a/crates/config/src/profile.rs b/crates/config/src/profile.rs
+index 35a2e6a..ac5e04b 100644
+--- a/crates/config/src/profile.rs
++++ b/crates/config/src/profile.rs
+@@ -76,6 +76,8 @@ pub struct Profile {
+     pub inbounds: crate::listener::InboundDefs,
+     pub platform: Platform,
+     pub report: LoadReport,
++    /// The profile's `global-client-fingerprint`, for provider nodes parsed later.
++    pub global_client_fingerprint: String,
+ }
+ 
+ impl Profile {
+@@ -127,6 +129,7 @@ impl Profile {
+             inbounds: crate::listener::InboundDefs::default(),
+             platform: Platform::TARGET,
+             report: LoadReport::default(),
++            global_client_fingerprint: String::new(),
+         }
+     }
+ 
+@@ -184,7 +187,7 @@ impl Names {
+     }
+ 
+     fn proxy_duplicate(&self, name: &str) -> bool {
+-        (self.known.contains(name) && !is_builtin(name))
++        (self.known.contains(name) && name != "GLOBAL")
+             || self.reserved.contains(name)
+             || self.quarantined.contains(name)
+     }
+@@ -205,7 +208,7 @@ fn validate_mesh_dialer(mesh: &MeshConfig, names: &Names) -> Result<()> {
+ 
+ fn parse_provider_proxies(
+     providers: &[ProxyProviderDef],
+-    options: &LoadOptions,
++    caps: &Capabilities,
+     quarantined: &mut Vec<Quarantined>,
+     report: &mut LoadReport,
+ ) -> Result<()> {
+@@ -226,7 +229,7 @@ fn parse_provider_proxies(
+                 provider.name
+             );
+             let parsed =
+-                parse_proxy(mapping, &options.capabilities).map_err(|err| err.prefixed(&prefix))?;
++                parse_proxy(mapping, caps).map_err(|err| err.prefixed(&prefix))?;
+             match parsed {
+                 ProxyParse::Ok(def) => report.provider_node_options(&provider.name, index, &def),
+                 ProxyParse::Quarantined { name, kind, reason } => {
+@@ -351,22 +354,6 @@ fn validate_dialers(proxies: &[ProxyDef], names: &Names) -> Result<()> {
+     Ok(())
+ }
+ 
+-/// Why `group`'s `use` list is refused, checked in its order as mihomo does.
+-fn used_provider_issue(
+-    group: &GroupDef,
+-    provider_defs: &[ProxyProviderDef],
+-    groups: &HashSet<String>,
+-) -> Option<String> {
+-    group.use_providers.iter().find_map(|provider| {
+-        let defined = provider_defs.iter().any(|p| &p.name == provider);
+-        if provider == RESERVED_PROVIDER || (!defined && groups.contains(provider)) {
+-            Some(format!("proxy group {provider} can't contains in `use`"))
+-        } else {
+-            (!defined).then(|| format!("{}: '{provider}' not found", group.name))
+-        }
+-    })
+-}
+-
+ fn resolve_groups(
+     raw: &RawConfig,
+     names: &mut Names,
+@@ -379,26 +366,35 @@ fn resolve_groups(
+     let mut filters = Vec::with_capacity(raw.proxy_groups.len());
+     for (index, map) in raw.proxy_groups.iter().enumerate() {
+         let line = raw.lines.proxy_groups.get(index).copied();
+-        if !matches!(map.get("name"), Some(Value::String(_))) {
+-            return Err(
+-                ConfigError::new(format!("proxy group {index}: missing name")).with_line(line),
++        let named = crate::lenient::scalar_text(map.get("name").unwrap_or(&Value::Null))
++            .is_some_and(|name| !name.is_empty());
++        if !named {
++            report.warn(
++                Cause::GroupRefused,
++                format!("proxy-groups[{index}]"),
++                "proxy group has no name and is skipped",
+             );
++            continue;
+         }
+         let (group, filter) = parse_with_filter(map).map_err(|err| {
+             err.prefixed(&format!("proxy group[{index}]: "))
+                 .with_line(line)
+         })?;
+         if names.groups.contains(&group.name) || names.known.contains(&group.name) {
+-            return Err(ConfigError::new(format!(
+-                "proxy group {}: the duplicate name",
+-                group.name
+-            ))
+-            .with_line(line));
++            report.warn(
++                Cause::GroupRefused,
++                format!("proxy-groups.{}", group.name),
++                format!(
++                    "proxy group {} is the duplicate name and is skipped, the first one is kept",
++                    group.name
++                ),
++            );
++            continue;
+         }
+         let prefix = format!("proxy-groups.{}.", group.name);
+         report.report_ignored(&prefix, &group.ignored);
+         names.groups.insert(group.name.clone());
+-        filters.push(filter.filter(|_| group.include_all_proxies));
++        filters.push((filter.filter(|_| group.include_all_proxies), index));
+         groups.push(group);
+     }
+     if let Some(cycle) = find_group_cycle(&groups) {
+@@ -415,11 +411,12 @@ fn resolve_groups(
+     sorted_providers.sort_unstable();
+ 
+     let mut refused = Vec::new();
+-    for (index, (group, filter)) in groups.iter_mut().zip(filters).enumerate() {
++    for (group, (filter, index)) in groups.iter_mut().zip(filters) {
+         let line = raw.lines.proxy_groups.get(index).copied();
+         let fail = |message: String| {
+             ConfigError::new(format!("proxy group[{index}]: {message}")).with_line(line)
+         };
++        let unsupported = group.unsupported.clone();
+         if group.empty_fallback.is_empty() {
+             group.empty_fallback = "COMPATIBLE".to_string();
+         }
+@@ -427,29 +424,58 @@ fn resolve_groups(
+         let fallback_ok = (is_builtin(&fallback) && fallback != "GLOBAL")
+             || (names.resolves(&fallback) && !names.groups.contains(&fallback));
+         if !fallback_ok {
+-            return Err(fail(format!(
+-                "{}: empty fallback proxy '{fallback}' not found",
+-                group.name
+-            )));
++            report.warn(
++                Cause::GroupMembersDropped,
++                format!("proxy-groups.{}", group.name),
++                format!(
++                    "empty fallback proxy '{fallback}' not found, COMPATIBLE is used instead"
++                ),
++            );
++            group.empty_fallback = "COMPATIBLE".to_string();
+         }
+-        if group.include_all_providers {
++        let fallback = group.empty_fallback.clone();
++        if group.include_all_providers && unsupported.is_none() {
+             group.use_providers = sorted_providers.iter().map(|s| (*s).to_string()).collect();
+         }
+         let mut dropped = Vec::new();
+-        if group.include_all_proxies {
++        if group.include_all_proxies && unsupported.is_none() {
+             dropped = group.expand_proxies(&sorted_proxies, &names.quarantined, filter);
+             if group.proxies.is_empty() && group.use_providers.is_empty() {
+                 group.proxies = vec![fallback.clone()];
+             }
+         }
+-        if group.proxies.is_empty() && group.use_providers.is_empty() {
+-            return Err(fail(format!("{}: `use` or `proxies` missing", group.name)));
++        // A `use` entry naming a group (or the reserved provider) is a structural
++        // mistake and stays a hard error; one naming nothing is dropped.
++        let mut kept_providers = Vec::with_capacity(group.use_providers.len());
++        let mut dropped_providers = Vec::new();
++        for provider in std::mem::take(&mut group.use_providers) {
++            let defined = provider_defs.iter().any(|p| p.name == provider);
++            if defined {
++                kept_providers.push(provider);
++            } else if unsupported.is_none()
++                && (provider == RESERVED_PROVIDER || names.groups.contains(&provider))
++            {
++                return Err(fail(format!(
++                    "proxy group {provider} can't contains in `use`"
++                )));
++            } else {
++                dropped_providers.push(provider);
++            }
+         }
+-        if let Some(issue) = used_provider_issue(group, provider_defs, &names.groups) {
+-            return Err(fail(issue));
++        group.use_providers = kept_providers;
++        if !dropped_providers.is_empty() {
++            report.warn(
++                Cause::GroupMembersDropped,
++                format!("proxy-groups.{}", group.name),
++                format!(
++                    "dropped providers that do not exist: {}",
++                    dropped_providers.join(", ")
++                ),
++            );
+         }
+         let had_proxies = !group.proxies.is_empty();
+         let mut kept = Vec::with_capacity(group.proxies.len());
++        let mut dropped_unknown = Vec::new();
+         for proxy in std::mem::take(&mut group.proxies) {
+             let builtin = is_builtin(&proxy) && proxy != "GLOBAL";
+             if names.known.contains(&proxy) || builtin {
+@@ -458,7 +484,7 @@ fn resolve_groups(
+                 quarantined_refs.insert(proxy.clone());
+                 dropped.push(proxy);
+             } else {
+-                return Err(fail(format!("{}: '{proxy}' not found", group.name)));
++                dropped_unknown.push(proxy);
+             }
+         }
+         group.proxies = kept;
+@@ -472,24 +498,51 @@ fn resolve_groups(
+                 format!("dropped quarantined members: {}", dropped.join(", ")),
+             );
+         }
+-        if had_proxies && group.proxies.is_empty() && group.use_providers.is_empty() {
++        if !dropped_unknown.is_empty() {
++            report.warn(
++                Cause::GroupMembersDropped,
++                format!("proxy-groups.{}", group.name),
++                format!(
++                    "dropped members that do not exist: {}",
++                    dropped_unknown.join(", ")
++                ),
++            );
++        }
++        if let Some(reason) = &unsupported {
+             report.warn(
+                 Cause::GroupRefused,
+                 format!("proxy-groups.{}", group.name),
+-                "every member is unsupported, connections through this group are refused",
++                format!("{reason}, connections through this group are refused"),
+             );
+             refused.push(group.name.clone());
+-        }
+-        if names.quarantined.contains(&group.default_selected) {
++        } else if group.proxies.is_empty() && group.use_providers.is_empty() {
+             report.warn(
+-                Cause::GroupDefaultIgnored,
++                Cause::GroupRefused,
+                 format!("proxy-groups.{}", group.name),
+-                format!(
+-                    "default-selected '{}' is unsupported and ignored",
+-                    group.default_selected
+-                ),
++                "every member is unsupported or missing, connections through this group are refused",
+             );
+-            group.default_selected.clear();
++            refused.push(group.name.clone());
++        }
++        if !group.default_selected.is_empty() {
++            let selected = group.default_selected.clone();
++            let why = if names.quarantined.contains(&selected) {
++                Some("is unsupported and ignored")
++            } else if !names.resolves(&selected)
++                && !is_builtin(&selected)
++                && group.use_providers.is_empty()
++            {
++                Some("not found and ignored")
++            } else {
++                None
++            };
++            if let Some(why) = why {
++                report.warn(
++                    Cause::GroupDefaultIgnored,
++                    format!("proxy-groups.{}", group.name),
++                    format!("default-selected '{selected}' {why}"),
++                );
++                group.default_selected.clear();
++            }
+         }
+         if group.kind != GroupKind::Select && had_proxies && group.interval == 0 {
+             group.interval = DEFAULT_GROUP_INTERVAL;
+@@ -547,21 +600,51 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+     }
+ 
+     let mesh = MeshConfig::read(&raw.mesh)?;
++    let global_client_fingerprint = raw
++        .general()
++        .get("global-client-fingerprint")
++        .and_then(crate::lenient::scalar_text)
++        .unwrap_or_default()
++        .trim()
++        .to_string();
++    let mut caps = options.capabilities.clone();
++    if caps.global_client_fingerprint.is_empty() {
++        caps.global_client_fingerprint = global_client_fingerprint.clone();
++    }
+     let mut names = Names::initial(&mesh);
+     let mut proxies: Vec<ProxyDef> = Vec::with_capacity(raw.proxies.len());
+     let mut quarantined: Vec<Quarantined> = Vec::new();
+     for (index, map) in std::mem::take(&mut raw.proxies).into_iter().enumerate() {
+-        let line = raw.lines.proxies.get(index).copied();
+-        let parsed = parse_proxy(&map, &options.capabilities)
+-            .map_err(|err| err.prefixed(&format!("proxy {index}: ")).with_line(line))?;
++        let parsed = match parse_proxy(&map, &caps) {
++            Ok(parsed) => parsed,
++            Err(err) => {
++                report.warn(
++                    Cause::ProxyQuarantined,
++                    format!("proxies[{index}]"),
++                    format!("proxy {index} is skipped: {err}"),
++                );
++                continue;
++            }
++        };
+         let name = match &parsed {
+             ProxyParse::Ok(def) => def.name.clone(),
+             ProxyParse::Quarantined { name, .. } => name.clone(),
+         };
+         if names.proxy_duplicate(&name) {
+-            return Err(
+-                ConfigError::new(format!("proxy {name} is the duplicate name")).with_line(line),
+-            );
++            let kind = match &parsed {
++                ProxyParse::Ok(def) => def.kind.type_name().to_string(),
++                ProxyParse::Quarantined { kind, .. } => kind.clone(),
++            };
++            let reason = format!("proxy {name} is the duplicate name, the first one is kept");
++            report.quarantined_node(None, &name, &reason);
++            quarantined.push(Quarantined {
++                index: Some(index),
++                provider: None,
++                name,
++                kind,
++                reason,
++            });
++            continue;
+         }
+         match parsed {
+             ProxyParse::Ok(def) => {
+@@ -607,7 +690,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+         }
+         proxy_providers.push(provider);
+     }
+-    parse_provider_proxies(&proxy_providers, options, &mut quarantined, &mut report)?;
++    parse_provider_proxies(&proxy_providers, &caps, &mut quarantined, &mut report)?;
+     let rule_providers = take_rule_providers(&mut raw.rule_providers, &mut report)?;
+ 
+     let proxy_names: Vec<String> = proxies.iter().map(|p| p.name.clone()).collect();
+@@ -677,6 +760,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+         inbounds,
+         platform: options.platform,
+         report,
++        global_client_fingerprint,
+     }))
+ }
+ 
+@@ -773,8 +857,17 @@ rules:
+ 
+     #[test]
+     fn names_that_never_existed_are_hard_errors() {
+-        let message = error("proxy-groups:\n  - {name: g, type: select, proxies: [missing]}\n");
+-        assert!(message.contains("'missing' not found"), "{message}");
++        // A group member that does not exist is dropped; the emptied group is refused.
++        let profile =
++            load_text("proxy-groups:\n  - {name: g, type: select, proxies: [missing]}\n")
++                .unwrap();
++        assert!(profile.refused_groups.iter().any(|name| name == "g"));
++        assert!(
++            profile
++                .warnings()
++                .iter()
++                .any(|w| w.message().contains("do not exist: missing"))
++        );
+         let message = error("rules:\n  - MATCH,nowhere\n");
+         assert_eq!(
+             message,
+@@ -789,7 +882,14 @@ rules:
+         );
+         let message = error("sub-rules:\n  s:\n    - SUB-RULE,(DOMAIN,a.com),DIRECT\n");
+         assert!(message.contains("sub-rule [DIRECT] not found"), "{message}");
+-        assert!(error("proxies:\n  - {type: direct}\n").contains("proxy 0"));
++        let profile = load_text("proxies:\n  - {type: direct}\n").unwrap();
++        assert!(profile.proxies.is_empty());
++        assert!(
++            profile
++                .warnings()
++                .iter()
++                .any(|w| w.message().contains("proxy 0 is skipped"))
++        );
+     }
+ 
+     #[test]
+@@ -801,8 +901,10 @@ rules:
+             message.ends_with("proxy group a can't contains in `use`"),
+             "{message}"
+         );
+-        let message = error("proxy-groups:\n  - {name: g, type: select, proxies: [GLOBAL]}\n");
+-        assert!(message.ends_with("g: 'GLOBAL' not found"), "{message}");
++        let profile =
++            load_text("proxy-groups:\n  - {name: g, type: select, proxies: [GLOBAL]}\n")
++                .unwrap();
++        assert!(profile.refused_groups.iter().any(|name| name == "g"));
+         assert!(
+             load_text(
+                 "proxy-groups:\n  - {name: GLOBAL, type: select, proxies: [DIRECT]}\n  - {name: g, type: select, proxies: [GLOBAL]}\n"
+@@ -937,7 +1039,10 @@ rules:
+     #[test]
+     fn duplicates_and_cycles_are_rejected() {
+         let two = "proxies:\n  - {name: a, type: direct}\n  - {name: a, type: direct}\n";
+-        assert_eq!(error(two), "proxy a is the duplicate name");
++        let profile = load_text(two).unwrap();
++        assert_eq!(profile.proxies.len(), 1);
++        assert_eq!(profile.quarantined.len(), 1);
++        assert!(profile.quarantined[0].reason.contains("duplicate name"));
+         let cycle = "proxy-groups:\n  - {name: a, type: select, proxies: [b]}\n  - {name: b, type: select, proxies: [a]}\n";
+         assert!(error(cycle).starts_with("loop is detected in ProxyGroup"));
+         let subs = "sub-rules:\n  a: [\"SUB-RULE,(DOMAIN,x.com),b\"]\n  b: [\"SUB-RULE,(DOMAIN,y.com),a\"]\n";
+@@ -948,6 +1053,41 @@ rules:
+         assert!(error(missing).contains("dialer-proxy [zz] not found"));
+     }
+ 
++    #[test]
++    fn bad_nodes_and_groups_are_isolated_not_fatal() {
++        let profile = load_text(
++            "proxies:\n  - {name: a, type: direct}\n  - {name: a, type: direct}\n  \
++             - {name: bad, type: trojan, server: x, port: 1}\n\
++             proxy-groups:\n  - {name: g, type: magic, proxies: [a]}\n  \
++             - {name: h, type: select, proxies: [a, missing], filter: '(abc'}\n  \
++             - {name: i, type: select, proxies: [a, bad]}\n",
++        )
++        .unwrap();
++        assert!(profile.refused_groups.iter().any(|name| name == "g"));
++        assert!(profile.refused_groups.iter().any(|name| name == "h"));
++        assert!(!profile.refused_groups.iter().any(|name| name == "i"));
++        let i = profile.groups.iter().find(|def| def.name == "i").unwrap();
++        assert_eq!(i.proxies, ["a"]);
++    }
++
++    #[test]
++    fn a_uid_rule_is_skipped_where_uid_is_not_read() {
++        let mut options = LoadOptions::default();
++        options.capabilities.rule_types.retain(|t| *t != "UID");
++        let profile = load_str(
++            "rules:\n  - UID,1000,DIRECT\n  - MATCH,DIRECT\n",
++            &options,
++        )
++        .unwrap();
++        assert_eq!(profile.rules.len(), 1);
++        assert!(
++            profile
++                .warnings()
++                .iter()
++                .any(|w| w.message().contains("uid rule"))
++        );
++    }
++
+     #[test]
+     fn profile_load_reports_a_missing_sub_rule_before_a_later_cycle_edge() {
+         let yaml =
+@@ -1509,19 +1649,23 @@ proxy-groups:
+         let global = profile.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
+         assert!(global.proxies.iter().any(|p| p == "TAILSCALE"));
+ 
++        let duplicate = load_text(
++            "mesh:\n  tailscale: {enable: true}\n\
++             proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
++        )
++        .unwrap();
++        assert!(duplicate.proxies.is_empty());
++        assert_eq!(duplicate.quarantined.len(), 1);
++        let duplicate = load_text(
++            "mesh:\n  tailscale: {enable: true}\n\
++             proxy-groups:\n  - {name: TAILSCALE, type: select, proxies: [DIRECT]}\n",
++        )
++        .unwrap();
+         assert!(
+-            error(
+-                "mesh:\n  tailscale: {enable: true}\n\
+-                 proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
+-            )
+-            .contains("duplicate name")
+-        );
+-        assert!(
+-            error(
+-                "mesh:\n  tailscale: {enable: true}\n\
+-                 proxy-groups:\n  - {name: TAILSCALE, type: select, proxies: [DIRECT]}\n",
+-            )
+-            .contains("duplicate name")
++            duplicate
++                .groups
++                .iter()
++                .all(|group| group.name != "TAILSCALE")
+         );
+         assert!(
+             error("mesh:\n  tailscale:\n    enable: true\n    dialer-proxy: missing\n")
+diff --git a/crates/config/src/profile/rules.rs b/crates/config/src/profile/rules.rs
+index e2ccaaa..7d54a2f 100644
+--- a/crates/config/src/profile/rules.rs
++++ b/crates/config/src/profile/rules.rs
+@@ -27,13 +27,26 @@ pub(super) fn checked_rules(
+     ctx: &RuleContext<'_>,
+     report: &mut LoadReport,
+ ) -> Result<(RuleLines, IndexMap<String, Vec<RuleDef>>)> {
+-    each_checked_rule(rules.iter(), source_lines, Scope::Top, ctx, report, drop)?;
++    let mut kept = RuleLines::default();
++    each_checked_rule(rules.iter(), source_lines, Scope::Top, ctx, report, |rule| {
++        kept.push(&rule.text);
++    })?;
+     let module_ctx = RuleContext {
+         refuse_unknown_scripts: true,
+         ..*ctx
+     };
+-    let rules = modules.ahead(rules, |line| {
+-        each_checked_rule([line], &[], Scope::Top, &module_ctx, report, drop)
++    let rules = modules.ahead(kept, |line| {
++        let mut kept = false;
++        each_checked_rule([line], &[], Scope::Top, &module_ctx, report, |_| {
++            kept = true;
++        })?;
++        if kept {
++            Ok(())
++        } else {
++            Err(ConfigError::new(
++                "uid rule not support this platform, the rule is skipped",
++            ))
++        }
+     });
+     let mut sub_rules = IndexMap::with_capacity(ctx.sub_rules.len());
+     for (name, lines) in ctx.sub_rules {
+@@ -134,17 +147,25 @@ fn each_checked_rule<'a>(
+         let rule = parse_rule(line).map_err(|err| fail(&err.message()))?;
+         types.clear();
+         cond_types(&rule.cond, &mut types);
+-        if let Some(unsupported) = types
++        let unsupported: Vec<&&str> = types
+             .iter()
+-            .find(|t| !ctx.capabilities.rule_types.contains(t))
+-        {
+-            if *unsupported == "UID" {
+-                return Err(fail("uid rule not support this platform"));
+-            }
++            .filter(|t| !ctx.capabilities.rule_types.contains(t))
++            .collect();
++        if let Some(other) = unsupported.iter().find(|t| ***t != "UID") {
+             return Err(fail(&format!(
+-                "rule type {unsupported} is not supported by this core"
++                "rule type {other} is not supported by this core"
+             )));
+         }
++        if !unsupported.is_empty() {
++            // A UID rule cannot match where the core reads no uid (Windows); skip the
++            // rule instead of refusing the profile. The shell strips these too.
++            report.info(
++                "rule_skipped",
++                format!("{path}[{index}]"),
++                "uid rule not support this platform, the rule is skipped".to_string(),
++            );
++            continue;
++        }
+         let proxy = || is_builtin(&rule.target) || ctx.names.resolves(&rule.target);
+         if matches!(rule.cond, Cond::SubRule(_)) {
+             if let Scope::Top = scope {
+diff --git a/crates/config/src/proxy/openvpn.rs b/crates/config/src/proxy/openvpn.rs
+index 750706a..ab8735d 100644
+--- a/crates/config/src/proxy/openvpn.rs
++++ b/crates/config/src/proxy/openvpn.rs
+@@ -150,6 +150,7 @@ pub(super) fn parse(f: &mut Fields<'_>) -> Result<OpenVpnOpts> {
+         ..OpenVpnOpts::default()
+     };
+     if let Some(mut stack) = f.sub("ip-stack")? {
++        stack.has("mode");
+         out.ip_stack_congestion_controller = stack.string("congestion-controller")?;
+     }
+     if f.raw("udp") == Some(&Value::Bool(false)) {
+diff --git a/crates/config/src/proxy/parse.rs b/crates/config/src/proxy/parse.rs
+index 1285e31..35cee5d 100644
+--- a/crates/config/src/proxy/parse.rs
++++ b/crates/config/src/proxy/parse.rs
+@@ -6,7 +6,7 @@ mod tls;
+ pub use self::tls::decode_ech_config;
+ use self::tls::{
+     ech_opts, ignore_ws_reality, jls_auth, jls_opts, jls_plugin, plain_tls, reality_opts,
+-    shadow_tls_layer, tls_opts, tls_without_reality,
++    server_name, shadow_tls_layer, tls_opts, tls_without_reality,
+ };
+ mod easytier;
+ mod masque;
+@@ -72,6 +72,8 @@ pub struct Capabilities {
+     pub ss_plugins: Vec<&'static str>,
+     pub ech: bool,
+     pub smux: bool,
++    /// The profile's `global-client-fingerprint`, a default for nodes that set none.
++    pub global_client_fingerprint: String,
+ }
+ 
+ impl Capabilities {
+@@ -87,6 +89,7 @@ impl Capabilities {
+             ss_plugins: [T0_SS_PLUGINS, T1_SS_PLUGINS].concat(),
+             ech: true,
+             smux: true,
++            global_client_fingerprint: String::new(),
+         }
+     }
+ 
+@@ -98,6 +101,7 @@ impl Capabilities {
+             ss_plugins: T0_SS_PLUGINS.to_vec(),
+             ech: false,
+             smux: false,
++            global_client_fingerprint: String::new(),
+         }
+     }
+ }
+@@ -146,15 +150,65 @@ fn quarantine<T>(reason: impl Into<String>) -> R<T> {
+     Err(Fail::Quarantine(reason.into()))
+ }
+ 
+-pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
+-    let Some(Value::String(type_name)) = map.get("type") else {
+-        return Err(ConfigError::new("missing type"));
++/// A missing required field sets the node aside rather than refusing the whole
++/// profile; a value of the wrong type or out of range stays a hard error, as that
++/// points at the profile's generator rather than one bad node.
++fn missing_required(err: &ConfigError) -> bool {
++    let message = err.message();
++    message.contains("has unset fields:") || message.starts_with("rematch requires")
++}
++
++fn apply_global_fingerprint(kind: &mut ProxyKind, global: &str) {
++    if global.is_empty() {
++        return;
++    }
++    let slot = match kind {
++        ProxyKind::Vmess(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::Vless(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::Trojan(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::Hysteria2(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::Tuic(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::AnyTls(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::Hysteria(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::GostRelay(o) => &mut o.tls.client_fingerprint,
++        ProxyKind::Ss(o) => &mut o.client_fingerprint,
++        ProxyKind::Snell(o) => &mut o.client_fingerprint,
++        _ => return,
+     };
++    if slot.is_empty() {
++        *slot = global.to_string();
++    }
++}
++
++pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
+     let mut f = Fields::tracked(map, true);
++    f.report_sub_unknown();
+     f.require("name");
+     let name = f.string("name")?;
+-    match parse_typed(&mut f, type_name, caps) {
+-        Ok((kind, common, smux)) => {
++    if name.is_empty() {
++        return Err(ConfigError::new("missing name"));
++    }
++    let type_name = f.string("type")?.trim().to_ascii_lowercase();
++    if type_name.is_empty() {
++        return Ok(ProxyParse::Quarantined {
++            name,
++            kind: type_name,
++            reason: "missing type".to_string(),
++        });
++    }
++    match parse_typed(&mut f, &type_name, caps) {
++        Ok((mut kind, common, smux)) => {
++            if let Err(err) = f.unset() {
++                if missing_required(&err) {
++                    return Ok(ProxyParse::Quarantined {
++                        name,
++                        kind: type_name,
++                        reason: err.to_string(),
++                    });
++                }
++                return Err(err);
++            }
++            apply_global_fingerprint(&mut kind, &caps.global_client_fingerprint);
+             // Provider overrides can set these even on protocols that do not read them.
+             f.note_unknown(|key| {
+                 matches!(
+@@ -168,7 +222,6 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
+                 )
+             });
+             let ignored = f.take_ignored();
+-            f.finish()?;
+             Ok(ProxyParse::Ok(Box::new(ProxyDef {
+                 name,
+                 common,
+@@ -179,9 +232,14 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
+         }
+         Err(Fail::Quarantine(reason)) => Ok(ProxyParse::Quarantined {
+             name,
+-            kind: type_name.clone(),
++            kind: type_name,
+             reason,
+         }),
++        Err(Fail::Hard(err)) if missing_required(&err) => Ok(ProxyParse::Quarantined {
++            name,
++            kind: type_name,
++            reason: err.to_string(),
++        }),
+         Err(Fail::Hard(err)) => Err(err),
+     }
+ }
+@@ -273,12 +331,6 @@ fn server_port(f: &mut Fields<'_>) -> R<(String, u16)> {
+     Ok((f.req_string("server")?, f.req_u16("port")?))
+ }
+ 
+-struct PluginOpts(Map);
+-
+-fn plugin_fields(map: &PluginOpts) -> Fields<'_> {
+-    Fields::new(&map.0, "plugin-opts", false)
+-}
+-
+ fn packet_fields(f: &mut Fields<'_>) -> R<(bool, bool, String)> {
+     Ok((
+         f.boolean("packet-addr")?,
+@@ -372,9 +424,7 @@ fn parse_trojan(f: &mut Fields<'_>, caps: &Capabilities) -> R<TrojanOpts> {
+ fn port_or_ports(f: &mut Fields<'_>, port: u16, ports_key: &str, what: &str) -> R<String> {
+     let ports = f.string(ports_key)?;
+     if port == 0 && ports.is_empty() {
+-        return Err(Fail::Hard(ConfigError::new(format!(
+-            "{what}: either 'port' or '{ports_key}' must be set"
+-        ))));
++        return quarantine(format!("{what}: either 'port' or '{ports_key}' must be set"));
+     }
+     Ok(ports)
+ }
+@@ -402,9 +452,7 @@ fn parse_hysteria2(f: &mut Fields<'_>, caps: &Capabilities) -> R<Hysteria2Opts>
+                 alpn: r.strings("alpn")?,
+             };
+             if realm.enable && realm.server_url.is_empty() {
+-                return Err(Fail::Hard(ConfigError::new(
+-                    "realm-opts: server-url is required",
+-                )));
++                return quarantine("realm-opts: server-url is required");
+             }
+             if !realm.enable {
+                 realm.stun_servers.clear();
+@@ -593,7 +641,13 @@ fn parse_snell(f: &mut Fields<'_>) -> R<SnellOpts> {
+         f.ignore("mode", "only snell version 6 reads it");
+     }
+     if let Some(mut o) = f.sub("obfs-opts")? {
+-        out.obfs_mode = o.string("mode")?;
++        out.obfs_mode = o.string("mode")?.trim().to_ascii_lowercase();
++        if !matches!(out.obfs_mode.as_str(), "" | "http" | "tls" | "shadow-tls" | "jls") {
++            return quarantine(format!(
++                "'obfs-opts.mode': obfs mode error: {}",
++                out.obfs_mode
++            ));
++        }
+         if out.obfs_mode == "shadow-tls" {
+             let node = format!("snell {}:{}", out.server, out.port);
+             out.shadow_tls = Some(shadow_tls_opts(o, &node)?);
+@@ -647,7 +701,7 @@ fn parse_shadowquic(f: &mut Fields<'_>) -> R<ShadowQuicOpts> {
+         port,
+         username: f.string("username")?,
+         password: f.string("password")?,
+-        sni: f.string("sni")?,
++        sni: server_name(f, "sni")?,
+         alpn: f.strings("alpn")?,
+         quic_versions: f.strings("quic-versions")?,
+         udp_over_stream: f.boolean("udp-over-stream")?,
+@@ -724,7 +778,7 @@ mod tests {
+             assert_eq!(def(value).kind, ProxyKind::Rematch(opts));
+         }
+         assert_eq!(
+-            error(json!({"name": "r", "type": "rematch"})),
++            quarantined(json!({"name": "r", "type": "rematch"})),
+             "rematch requires at least one of target-rematch-name or target-sub-rule"
+         );
+         let proxy = def(
+@@ -863,7 +917,7 @@ mod tests {
+             "jls-opts": {"username": "parent", "password": "parent"},
+             "xhttp-opts": {"download-settings": {"jls-opts": {"password": "p"}}}});
+         assert_eq!(
+-            error(node.clone()),
++            quarantined(node.clone()),
+             "jls: username and password are required"
+         );
+         for (value, username) in [
+@@ -884,16 +938,19 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn missing_required_fields_are_hard_errors() {
+-        let message = error(json!({"name": "a", "type": "trojan", "server": "x"}));
++    fn missing_required_fields_set_the_node_aside() {
++        let message = quarantined(json!({"name": "a", "type": "trojan", "server": "x"}));
+         assert_eq!(message, "'' has unset fields: password, port");
+         assert!(
+-            error(json!({"name": "a", "type": "vless", "server": "x", "port": 1})).contains("uuid")
++            quarantined(json!({"name": "a", "type": "vless", "server": "x", "port": 1}))
++                .contains("uuid")
+         );
+-        assert_eq!(error(json!({"name": "a"})), "missing type");
++        assert_eq!(quarantined(json!({"name": "a"})), "missing type");
+         assert!(error(json!({"type": "direct"})).contains("name"));
+-        assert!(error(json!({"name": "a", "type": "hysteria2", "server": "x"})).contains("ports"));
+-        let message = error(
++        assert!(
++            quarantined(json!({"name": "a", "type": "hysteria2", "server": "x"})).contains("ports")
++        );
++        let message = quarantined(
+             json!({"name": "a", "type": "vless", "server": "x", "port": 1, "uuid": "u",
+             "tls": true, "reality-opts": {"short-id": "ab"}}),
+         );
+@@ -905,6 +962,92 @@ mod tests {
+             .contains("port"));
+     }
+ 
++    #[test]
++    fn legacy_field_spellings_are_read_as_fallbacks() {
++        // type and network case, the websocket alias, sni for servername, and the
++        // top-level headers/host a legacy subscription carries.
++        let node = def(json!({"name": "a", "type": "VMess", "server": "x", "port": 1,
++            "uuid": "u", "cipher": "auto", "tls": true, "sni": "sni.test",
++            "network": "WebSocket", "headers": {"X-A": "1"}, "host": "h.test",
++            "ws-opts": {"path": "/p"}}));
++        let ProxyKind::Vmess(v) = &node.kind else {
++            panic!("not vmess")
++        };
++        assert_eq!(v.tls.server_name, "sni.test");
++        let Transport::Ws(ws) = &v.transport else {
++            panic!("not ws")
++        };
++        assert_eq!(ws.headers["Host"], "h.test");
++        assert_eq!(ws.headers["X-A"], "1");
++        // servername for sni, ws-opts.host, grpc service-name spellings.
++        let node = def(json!({"name": "a", "type": "trojan", "server": "x", "port": 1,
++            "password": "p", "servername": "sn.test", "network": "ws",
++            "ws-opts": {"host": "ws.test"}}));
++        let ProxyKind::Trojan(t) = &node.kind else {
++            panic!("not trojan")
++        };
++        assert_eq!(t.tls.server_name, "sn.test");
++        let Transport::Ws(ws) = &t.transport else {
++            panic!("not ws")
++        };
++        assert_eq!(ws.headers["Host"], "ws.test");
++        for extra in [
++            json!({"grpc-service-name": "top"}),
++            json!({"grpc-opts": {"service-name": "sub"}}),
++            json!({"grpc-opts": {"grpc-service-name": "sub"}}),
++        ] {
++            let mut node = json!({"name": "a", "type": "vless", "server": "x", "port": 1,
++                "uuid": "u", "network": "grpc"});
++            node.as_object_mut()
++                .unwrap()
++                .extend(extra.as_object().unwrap().clone());
++            let node = def(node);
++            let ProxyKind::Vless(v) = &node.kind else {
++                panic!("not vless")
++            };
++            let Transport::Grpc(grpc) = &v.transport else {
++                panic!("not grpc")
++            };
++            assert!(!grpc.service_name.is_empty());
++        }
++        // ss top-level skip-cert-verify reaches the plugin TLS layer.
++        let node = def(json!({"name": "a", "type": "ss", "server": "x", "port": 1,
++            "cipher": "aes-128-gcm", "password": "p", "skip-cert-verify": true,
++            "plugin": "v2ray-plugin", "plugin-opts": {"mode": "websocket", "tls": true}}));
++        let ProxyKind::Ss(ss) = &node.kind else {
++            panic!("not ss")
++        };
++        let Some(SsPlugin::V2ray(opts)) = &ss.plugin else {
++            panic!("not v2ray")
++        };
++        assert!(opts.skip_cert_verify);
++        // An unknown key inside a sub-map is reported with its path.
++        let node = def(json!({"name": "a", "type": "vless", "server": "x", "port": 1,
++            "uuid": "u", "network": "ws", "ws-opts": {"path": "/p", "bogus": 1}}));
++        assert!(
++            texts(&node)
++                .iter()
++                .any(|note| note.contains("ws-opts.bogus")),
++            "{:?}",
++            texts(&node)
++        );
++    }
++
++    #[test]
++    fn a_global_client_fingerprint_fills_only_empty_node_values() {
++        let mut caps = Capabilities::full();
++        caps.global_client_fingerprint = "chrome".into();
++        let node = json!({"name": "a", "type": "trojan", "server": "x", "port": 1,
++            "password": "p"});
++        let ProxyParse::Ok(def) = parse_proxy(node.as_object().unwrap(), &caps).unwrap() else {
++            panic!("quarantined")
++        };
++        let ProxyKind::Trojan(t) = &def.kind else {
++            panic!("not trojan")
++        };
++        assert_eq!(t.tls.client_fingerprint, "chrome");
++    }
++
+     #[test]
+     fn a_negative_tuning_number_reads_as_unset_with_a_warning() {
+         let tuic = def(
+@@ -972,10 +1115,7 @@ mod tests {
+             (
+                 json!({"name": "w", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto",
+                        "network": "ws", "ws-path": "/p", "ws-headers": {"Host": "h"}}),
+-                vec![
+-                    "ws-path is ignored: it was removed. WebSocket uses ws-opts.path",
+-                    "ws-headers is ignored: it was removed. WebSocket uses ws-opts.headers",
+-                ],
++                vec![],
+             ),
+             (
+                 json!({"name": "s", "type": "snell", "server": "x", "port": 1, "psk": "k", "version": 4,
+@@ -1186,7 +1326,7 @@ mod tests {
+         };
+         assert_eq!(h.ports, "1000-2000");
+         assert!(
+-            error(json!({"name": "h", "type": "hysteria", "server": "x", "port": 1}))
++            quarantined(json!({"name": "h", "type": "hysteria", "server": "x", "port": 1}))
+                 .contains("down, up")
+         );
+     }
+@@ -1224,7 +1364,7 @@ mod tests {
+         assert_eq!(w.peers[1].reserved, [4, 5, 6]);
+ 
+         assert!(
+-            error(wg(
++            quarantined(wg(
+                 json!({"peers": [{"server": "a", "port": 1, "public-key": "p"}]})
+             ))
+             .contains("missing allowed_ips for peer 0")
+diff --git a/crates/config/src/proxy/parse/gost_relay.rs b/crates/config/src/proxy/parse/gost_relay.rs
+index 1e17a02..83e2716 100644
+--- a/crates/config/src/proxy/parse/gost_relay.rs
++++ b/crates/config/src/proxy/parse/gost_relay.rs
+@@ -3,13 +3,11 @@ use super::*;
+ pub(super) fn gost_relay_opts(f: &mut Fields<'_>) -> R<GostRelayOpts> {
+     let (server, port) = server_port(f)?;
+     if server.is_empty() || port == 0 {
+-        return Err(Fail::Hard(ConfigError::new(
+-            "gost-relay requires a valid server and port",
+-        )));
++        return quarantine("gost-relay requires a valid server and port");
+     }
+     let tls = TlsOpts {
+         enabled: f.boolean("tls")?,
+-        server_name: f.string("sni")?,
++        server_name: server_name(f, "sni")?,
+         skip_cert_verify: f.boolean("skip-cert-verify")?,
+         fingerprint: f.string("fingerprint")?,
+         certificate: f.string("certificate")?,
+diff --git a/crates/config/src/proxy/parse/masque.rs b/crates/config/src/proxy/parse/masque.rs
+index b92101d..47e4219 100644
+--- a/crates/config/src/proxy/parse/masque.rs
++++ b/crates/config/src/proxy/parse/masque.rs
+@@ -18,7 +18,15 @@ pub(super) fn parse(f: &mut Fields<'_>) -> R<MasqueOpts> {
+         ip: f.string("ip")?,
+         ipv6: f.string("ipv6")?,
+         uri: f.string("uri")?,
+-        sni: f.string("sni")?,
++        sni: {
++            let sni = f.string("sni")?;
++            if sni.is_empty() {
++                f.string("servername")?
++            } else {
++                f.has("servername");
++                sni
++            }
++        },
+         mtu: f.u32("mtu")?,
+         handshake_timeout: handshake_timeout as u64,
+         skip_cert_verify: f.boolean("skip-cert-verify")?,
+@@ -33,6 +41,7 @@ pub(super) fn parse(f: &mut Fields<'_>) -> R<MasqueOpts> {
+     // mihomo accepts this placeholder but pins the endpoint key instead of its name.
+     f.string("name-cert-verify")?;
+     if let Some(mut stack) = f.sub("ip-stack")? {
++        stack.has("mode");
+         out.ip_stack_congestion_controller = stack.string("congestion-controller")?;
+     }
+     Ok(out)
+diff --git a/crates/config/src/proxy/parse/ss.rs b/crates/config/src/proxy/parse/ss.rs
+index ef59321..012f2ff 100644
+--- a/crates/config/src/proxy/parse/ss.rs
++++ b/crates/config/src/proxy/parse/ss.rs
+@@ -4,9 +4,16 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
+     let (server, port) = server_port(f)?;
+     let password = f.req_string("password")?;
+     let cipher = f.req_string("cipher")?;
+-    let plugin_name = f.string("plugin")?;
+-    let plugin_map = PluginOpts(f.object("plugin-opts")?.cloned().unwrap_or_default());
+-    let plugin = match plugin_name.as_str() {
++    let plugin_name = f.string("plugin")?.trim().to_ascii_lowercase();
++    // A top-level skip-cert-verify on an ss node names its plugin's TLS layer in
++    // legacy subscriptions; plugin-opts' own value wins when set.
++    let top_skip = f.opt_bool("skip-cert-verify")?;
++    let plugin_has_skip = f.object("plugin-opts")?.is_some_and(|map| {
++        map.keys()
++            .any(|key| key.to_ascii_lowercase().replace('_', "-") == "skip-cert-verify")
++    });
++    let empty = Map::new();
++    let mut plugin = match plugin_name.as_str() {
+         "" => None,
+         name if T2_SS_PLUGINS.contains(&name) => {
+             return quarantine(format!(
+@@ -21,20 +28,24 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
+             ));
+         }
+         "obfs" => {
+-            let mut o = plugin_fields(&plugin_map);
+-            let mode = o.string("mode")?;
++            let mut o = match f.sub("plugin-opts")? {
++                Some(o) => o,
++                None => f.child(&empty, "plugin-opts", false),
++            };
++            let mode = o.string("mode")?.trim().to_ascii_lowercase();
+             let host = o
+                 .opt_string("host")?
+                 .unwrap_or_else(|| "bing.com".to_string());
+             if mode != "tls" && mode != "http" {
+-                return Err(Fail::Hard(ConfigError::new(format!(
+-                    "'plugin-opts.mode': obfs mode error: {mode}"
+-                ))));
++                return quarantine(format!("'plugin-opts.mode': obfs mode error: {mode}"));
+             }
+             Some(SsPlugin::Obfs { mode, host })
+         }
+         "v2ray-plugin" | "gost-plugin" => {
+-            let mut o = plugin_fields(&plugin_map);
++            let mut o = match f.sub("plugin-opts")? {
++                Some(o) => o,
++                None => f.child(&empty, "plugin-opts", false),
++            };
+             let plugin = websocket_plugin(&mut o, caps, plugin_name == "gost-plugin").map_err(
+                 |failure| match failure {
+                     Fail::Hard(error) if plugin_name == "gost-plugin" => {
+@@ -44,10 +55,10 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
+                 },
+             )?;
+             if plugin.mode != "websocket" {
+-                return Err(Fail::Hard(ConfigError::new(format!(
++                return quarantine(format!(
+                     "'plugin-opts.mode': obfs mode error: {}",
+                     plugin.mode
+-                ))));
++                ));
+             }
+             Some(if plugin_name == "gost-plugin" {
+                 SsPlugin::Gost(Box::new(plugin))
+@@ -55,13 +66,34 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
+                 SsPlugin::V2ray(Box::new(plugin))
+             })
+         }
+-        "jls" => Some(SsPlugin::Jls(jls_plugin(plugin_fields(&plugin_map))?)),
+-        "shadow-tls" => Some(SsPlugin::ShadowTls(shadow_tls_opts(
+-            plugin_fields(&plugin_map),
+-            &format!("ss {server}:{port}"),
+-        )?)),
++        "jls" => {
++            let o = match f.sub("plugin-opts")? {
++                Some(o) => o,
++                None => f.child(&empty, "plugin-opts", false),
++            };
++            Some(SsPlugin::Jls(jls_plugin(o)?))
++        }
++        "shadow-tls" => {
++            let o = match f.sub("plugin-opts")? {
++                Some(o) => o,
++                None => f.child(&empty, "plugin-opts", false),
++            };
++            Some(SsPlugin::ShadowTls(shadow_tls_opts(
++                o,
++                &format!("ss {server}:{port}"),
++            )?))
++        }
+         other => return quarantine(format!("unknown shadowsocks plugin '{other}'")),
+     };
++    if top_skip == Some(true) && !plugin_has_skip {
++        match &mut plugin {
++            Some(SsPlugin::V2ray(plugin) | SsPlugin::Gost(plugin)) => {
++                plugin.skip_cert_verify = true;
++            }
++            Some(SsPlugin::ShadowTls(opts)) => opts.skip_cert_verify = true,
++            _ => {}
++        }
++    }
+     Ok(SsOpts {
+         server,
+         port,
+@@ -76,8 +108,12 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
+ 
+ fn websocket_plugin(o: &mut Fields<'_>, caps: &Capabilities, gost: bool) -> R<V2rayPlugin> {
+     let tls = o.boolean("tls")?;
++    let mode = match o.string("mode")?.trim().to_ascii_lowercase().as_str() {
++        "ws" => "websocket".to_string(),
++        other => other.to_string(),
++    };
+     Ok(V2rayPlugin {
+-        mode: o.string("mode")?,
++        mode,
+         host: o
+             .opt_string("host")?
+             .unwrap_or_else(|| "bing.com".to_string()),
+@@ -86,9 +122,7 @@ fn websocket_plugin(o: &mut Fields<'_>, caps: &Capabilities, gost: bool) -> R<V2
+         ech: if tls {
+             ech_opts(o, caps)?
+         } else {
+-            if !gost {
+-                let _ = o.sub("ech-opts")?;
+-            }
++            o.has("ech-opts");
+             None
+         },
+         fingerprint: o.string("fingerprint")?,
+diff --git a/crates/config/src/proxy/parse/tls.rs b/crates/config/src/proxy/parse/tls.rs
+index e57b039..a9a94fb 100644
+--- a/crates/config/src/proxy/parse/tls.rs
++++ b/crates/config/src/proxy/parse/tls.rs
+@@ -73,9 +73,7 @@ pub(super) fn jls_auth(mut f: Fields<'_>) -> R<JlsOpts> {
+         password: f.string("password")?,
+     };
+     if auth.username.is_empty() != auth.password.is_empty() {
+-        return Err(Fail::Hard(ConfigError::new(
+-            "jls: username and password are required",
+-        )));
++        return quarantine("jls: username and password are required");
+     }
+     Ok(auth)
+ }
+@@ -100,9 +98,7 @@ pub(super) fn jls_plugin(mut f: Fields<'_>) -> R<JlsPlugin> {
+         password: f.req_string("password")?,
+     };
+     if host.is_empty() || auth.username.is_empty() || auth.password.is_empty() {
+-        return Err(Fail::Hard(ConfigError::new(
+-            "jls: host, username and password are required",
+-        )));
++        return quarantine("jls: host, username and password are required");
+     }
+     Ok(JlsPlugin { host, auth, alpn })
+ }
+@@ -162,10 +158,23 @@ pub(super) fn ignore_ws_reality(f: &mut Fields<'_>, tls: &TlsOpts, transport: &T
+     }
+ }
+ 
++/// `sni` and `servername` name the same TLS server name; each type's own key wins and the
++/// other is the fallback legacy subscriptions carry.
++pub(super) fn server_name(f: &mut Fields<'_>, name_key: &str) -> R<String> {
++    let primary = f.string(name_key)?;
++    let other = if name_key == "sni" { "servername" } else { "sni" };
++    if primary.is_empty() {
++        Ok(f.string(other)?)
++    } else {
++        let _ = f.string(other);
++        Ok(primary)
++    }
++}
++
+ fn tls_fields(f: &mut Fields<'_>, name_key: &str, caps: &Capabilities) -> R<TlsOpts> {
+     Ok(TlsOpts {
+         enabled: false,
+-        server_name: f.string(name_key)?,
++        server_name: server_name(f, name_key)?,
+         alpn: f.strings("alpn")?,
+         alpn_set: f.has("alpn"),
+         skip_cert_verify: f.boolean("skip-cert-verify")?,
+@@ -188,7 +197,7 @@ pub(super) fn plain_tls(f: &mut Fields<'_>) -> R<TlsOpts> {
+     }
+     Ok(TlsOpts {
+         enabled: f.boolean("tls")?,
+-        server_name: f.string("sni")?,
++        server_name: server_name(f, "sni")?,
+         skip_cert_verify: f.boolean("skip-cert-verify")?,
+         fingerprint: f.string("fingerprint")?,
+         certificate: f.string("certificate")?,
+diff --git a/crates/config/src/proxy/parse/transport.rs b/crates/config/src/proxy/parse/transport.rs
+index 0f18e08..914ef99 100644
+--- a/crates/config/src/proxy/parse/transport.rs
++++ b/crates/config/src/proxy/parse/transport.rs
+@@ -1,3 +1,5 @@
++use indexmap::IndexMap;
++
+ use super::*;
+ 
+ pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<SmuxOpts>> {
+@@ -10,7 +12,7 @@ pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<Smu
+     };
+     let mut out = SmuxOpts {
+         enabled: s.boolean("enabled")?,
+-        protocol: s.string("protocol")?,
++        protocol: s.string("protocol")?.trim().to_ascii_lowercase(),
+         max_connections: s.loose("max-connections", 0)?,
+         min_streams: s.loose("min-streams", 0)?,
+         max_streams: s.loose("max-streams", 0)?,
+@@ -31,25 +33,57 @@ pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<Smu
+             return quarantine("option 'smux' is not implemented yet");
+         }
+         if !matches!(out.protocol.as_str(), "" | "smux" | "yamux" | "h2mux") {
+-            return Err(Fail::Hard(ConfigError::new(format!(
++            return quarantine(format!(
+                 "'smux.protocol': unknown smux protocol: {}",
+                 out.protocol
+-            ))));
++            ));
+         }
+     }
+     Ok(Some(out))
+ }
+ 
++fn set_host_header(headers: &mut IndexMap<String, String>, host: &str) {
++    if !host.is_empty() && !headers.keys().any(|key| key.eq_ignore_ascii_case("host")) {
++        headers.insert("Host".to_string(), host.to_string());
++    }
++}
++
+ fn ws_opts(f: &mut Fields<'_>, upgrade: bool) -> R<WsOpts> {
+     let mut out = WsOpts::default();
++    let mut ws_host = String::new();
+     if let Some(mut o) = f.sub("ws-opts")? {
+         out.path = o.string("path")?;
+         out.headers = headers(&mut o, "headers")?;
++        ws_host = o.string("host")?;
+         out.max_early_data = o.loose("max-early-data", 0)?;
+         out.early_data_header_name = o.string("early-data-header-name")?;
+         out.v2ray_http_upgrade = o.boolean("v2ray-http-upgrade")?;
+         out.v2ray_http_upgrade_fast_open = o.boolean("v2ray-http-upgrade-fast-open")?;
+     }
++    // Legacy Clash/CFW subscriptions carry ws-path/ws-headers, and some carry
++    // headers/host, at the top level; honour them as fallbacks.
++    if out.path.is_empty() {
++        out.path = f.string("ws-path")?;
++    } else {
++        f.ignore("ws-path", "ws-opts.path takes precedence");
++    }
++    if out.headers.is_empty() {
++        out.headers = headers(f, "headers")?;
++    } else {
++        f.ignore("headers", "ws-opts.headers takes precedence");
++    }
++    if out.headers.is_empty() {
++        out.headers = headers(f, "ws-headers")?;
++    } else {
++        f.ignore("ws-headers", "the headers already set take precedence");
++    }
++    let host = if ws_host.is_empty() {
++        f.string("host")?
++    } else {
++        f.has("host");
++        ws_host
++    };
++    set_host_header(&mut out.headers, &host);
+     out.v2ray_http_upgrade |= upgrade;
+     Ok(out)
+ }
+@@ -103,7 +137,13 @@ fn xhttp_download(mut d: Fields<'_>, caps: &Capabilities) -> R<XhttpDownload> {
+         fingerprint: opt_text(&mut d, "fingerprint")?,
+         certificate: opt_text(&mut d, "certificate")?,
+         private_key: opt_text(&mut d, "private-key")?,
+-        server_name: opt_text(&mut d, "servername")?,
++        server_name: match opt_text(&mut d, "servername")? {
++            Some(name) if !name.is_empty() => {
++                d.has("sni");
++                Some(name)
++            }
++            _ => opt_text(&mut d, "sni")?,
++        },
+         client_fingerprint: opt_text(&mut d, "client-fingerprint")?,
+         ech: ech_opts(&mut d, caps)?,
+         shadow_tls: shadow_tls_layer(&mut d)?,
+@@ -111,39 +151,49 @@ fn xhttp_download(mut d: Fields<'_>, caps: &Capabilities) -> R<XhttpDownload> {
+ }
+ 
+ fn xhttp_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<XhttpOpts> {
+-    let Some(mut o) = f.sub("xhttp-opts")? else {
+-        return Ok(XhttpOpts::default());
+-    };
+-    let out = XhttpOpts {
+-        path: o.string("path")?,
+-        host: o.string("host")?,
+-        mode: o.string("mode")?,
+-        headers: headers(&mut o, "headers")?,
+-        no_grpc_header: o.boolean("no-grpc-header")?,
+-        x_padding_bytes: o.string("x-padding-bytes")?,
+-        x_padding_obfs_mode: o.boolean("x-padding-obfs-mode")?,
+-        x_padding_key: o.string("x-padding-key")?,
+-        x_padding_header: o.string("x-padding-header")?,
+-        x_padding_placement: o.string("x-padding-placement")?,
+-        x_padding_method: o.string("x-padding-method")?,
+-        uplink_http_method: o.string("uplink-http-method")?,
+-        session_placement: o.string("session-placement")?,
+-        session_key: o.string("session-key")?,
+-        session_table: o.string("session-table")?,
+-        session_length: o.string("session-length")?,
+-        seq_placement: o.string("seq-placement")?,
+-        seq_key: o.string("seq-key")?,
+-        uplink_data_placement: o.string("uplink-data-placement")?,
+-        uplink_data_key: o.string("uplink-data-key")?,
+-        uplink_chunk_size: o.string("uplink-chunk-size")?,
+-        sc_max_each_post_bytes: o.string("sc-max-each-post-bytes")?,
+-        sc_min_posts_interval_ms: o.string("sc-min-posts-interval-ms")?,
+-        reuse: reuse_settings(&mut o, "reuse-settings")?,
+-        download: match o.sub("download-settings")? {
+-            Some(d) => Some(Box::new(xhttp_download(d, caps)?)),
+-            None => None,
+-        },
+-    };
++    let mut out = XhttpOpts::default();
++    if let Some(mut o) = f.sub("xhttp-opts")? {
++        out = XhttpOpts {
++            path: o.string("path")?,
++            host: o.string("host")?,
++            mode: o.string("mode")?,
++            headers: headers(&mut o, "headers")?,
++            no_grpc_header: o.boolean("no-grpc-header")?,
++            x_padding_bytes: o.string("x-padding-bytes")?,
++            x_padding_obfs_mode: o.boolean("x-padding-obfs-mode")?,
++            x_padding_key: o.string("x-padding-key")?,
++            x_padding_header: o.string("x-padding-header")?,
++            x_padding_placement: o.string("x-padding-placement")?,
++            x_padding_method: o.string("x-padding-method")?,
++            uplink_http_method: o.string("uplink-http-method")?,
++            session_placement: o.string("session-placement")?,
++            session_key: o.string("session-key")?,
++            session_table: o.string("session-table")?,
++            session_length: o.string("session-length")?,
++            seq_placement: o.string("seq-placement")?,
++            seq_key: o.string("seq-key")?,
++            uplink_data_placement: o.string("uplink-data-placement")?,
++            uplink_data_key: o.string("uplink-data-key")?,
++            uplink_chunk_size: o.string("uplink-chunk-size")?,
++            sc_max_each_post_bytes: o.string("sc-max-each-post-bytes")?,
++            sc_min_posts_interval_ms: o.string("sc-min-posts-interval-ms")?,
++            reuse: reuse_settings(&mut o, "reuse-settings")?,
++            download: match o.sub("download-settings")? {
++                Some(d) => Some(Box::new(xhttp_download(d, caps)?)),
++                None => None,
++            },
++        };
++    }
++    if out.headers.is_empty() {
++        out.headers = headers(f, "headers")?;
++    } else {
++        f.ignore("headers", "xhttp-opts.headers takes precedence");
++    }
++    if out.host.is_empty() {
++        out.host = f.string("host")?;
++    } else {
++        f.has("host");
++    }
+     Ok(out)
+ }
+ 
+@@ -152,37 +202,66 @@ pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities)
+     for key in ["ws-opts", "h2-opts", "http-opts", "grpc-opts", "xhttp-opts"] {
+         f.has(key);
+     }
+-    let transport = network_transport(f, network, caps)?;
+-    f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
+-    f.ignore(
+-        "ws-headers",
+-        "it was removed. WebSocket uses ws-opts.headers",
+-    );
++    let network = match network.trim().to_ascii_lowercase().as_str() {
++        "websocket" => "ws".to_string(),
++        other => other.to_string(),
++    };
++    let transport = network_transport(f, &network, caps)?;
++    if !matches!(network.as_str(), "ws" | "httpupgrade") {
++        f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
++        f.ignore(
++            "ws-headers",
++            "it was removed. WebSocket uses ws-opts.headers",
++        );
++    }
++    if network != "grpc" {
++        f.ignore(
++            "grpc-service-name",
++            "only the grpc network reads it, as grpc-opts.grpc-service-name",
++        );
++    }
++    if !matches!(network.as_str(), "ws" | "httpupgrade" | "h2" | "http" | "xhttp") {
++        f.ignore("headers", "this network does not read top-level headers");
++        f.ignore("host", "this network does not read a top-level host");
++    } else if network == "h2" {
++        f.ignore("headers", "the h2 network does not read top-level headers");
++    }
+     Ok(transport)
+ }
+ 
+ fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
+-    let network = network.to_ascii_lowercase();
+-    if T2_NETWORKS.contains(&network.as_str()) {
++    if T2_NETWORKS.contains(&network) {
+         return quarantine(format!("network '{network}' is not supported by this core"));
+     }
+-    let known = T0_NETWORKS.contains(&network.as_str()) || T1_NETWORKS.contains(&network.as_str());
+-    if known && !caps.transports.contains(&network.as_str()) {
++    let known = T0_NETWORKS.contains(&network) || T1_NETWORKS.contains(&network);
++    if known && !caps.transports.contains(&network) {
+         return quarantine(format!("network '{network}' is not implemented yet"));
+     }
+-    Ok(match network.as_str() {
++    Ok(match network {
+         "ws" => Transport::Ws(ws_opts(f, false)?),
+         "httpupgrade" => Transport::Ws(ws_opts(f, true)?),
+         "grpc" => {
+             let mut out = GrpcOpts::default();
+             if let Some(mut o) = f.sub("grpc-opts")? {
+                 out.service_name = o.string("grpc-service-name")?;
++                if out.service_name.is_empty() {
++                    out.service_name = o.string("service-name")?;
++                } else {
++                    o.has("service-name");
++                }
+                 out.user_agent = o.string("grpc-user-agent")?;
+                 out.ping_interval = o.loose("ping-interval", 0)?;
+                 out.max_connections = o.loose("max-connections", 0)?;
+                 out.min_streams = o.loose("min-streams", 0)?;
+                 out.max_streams = o.loose("max-streams", 0)?;
+             }
++            if out.service_name.is_empty() {
++                out.service_name = f.string("grpc-service-name")?;
++            } else {
++                f.has("grpc-service-name");
++            }
++            f.ignore("headers", "the grpc network does not read top-level headers");
++            f.ignore("host", "the grpc network does not read a top-level host");
+             Transport::Grpc(out)
+         }
+         "h2" => {
+@@ -191,6 +270,11 @@ fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) ->
+                 out.host = o.strings("host")?;
+                 out.path = o.string("path")?;
+             }
++            if out.host.is_empty() {
++                out.host = f.strings("host")?;
++            } else {
++                f.has("host");
++            }
+             Transport::H2(out)
+         }
+         "http" => {
+@@ -200,6 +284,20 @@ fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) ->
+                 out.path = o.strings("path")?;
+                 out.headers = o.list_map("headers")?;
+             }
++            if out.headers.is_empty() {
++                out.headers = f.list_map("headers")?;
++            } else {
++                f.ignore("headers", "http-opts.headers takes precedence");
++            }
++            let host = f.string("host")?;
++            if !host.is_empty()
++                && !out
++                    .headers
++                    .keys()
++                    .any(|key| key.eq_ignore_ascii_case("host"))
++            {
++                out.headers.insert("Host".to_string(), vec![host]);
++            }
+             Transport::Http(out)
+         }
+         "xhttp" => Transport::Xhttp(Box::new(xhttp_opts(f, caps)?)),
+diff --git a/crates/config/src/proxy/parse/wireguard.rs b/crates/config/src/proxy/parse/wireguard.rs
+index 0ecd858..fb0a192 100644
+--- a/crates/config/src/proxy/parse/wireguard.rs
++++ b/crates/config/src/proxy/parse/wireguard.rs
+@@ -17,6 +17,7 @@ pub(super) fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
+         ..WireGuardOpts::default()
+     };
+     if let Some(mut stack) = f.sub("ip-stack")? {
++        stack.has("mode");
+         out.ip_stack_congestion_controller = stack.string("congestion-controller")?;
+     }
+     if let Some(mut a) = f.sub("amnezia-wg-option")? {
+@@ -63,12 +64,10 @@ pub(super) fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
+                     "'peers[{index}]' expected a map"
+                 ))));
+             };
+-            let mut p = Fields::new(peer, &format!("peers[{index}]"), true);
++            let mut p = f.child(peer, &format!("peers[{index}]"), true);
+             let allowed_ips = p.strings("allowed-ips")?;
+             if allowed_ips.is_empty() {
+-                return Err(Fail::Hard(ConfigError::new(format!(
+-                    "missing allowed_ips for peer {index}"
+-                ))));
++                return quarantine(format!("missing allowed_ips for peer {index}"));
+             }
+             let own = p.u8_list("reserved")?;
+             out.peers.push(WgPeer {
+diff --git a/crates/config/src/raw.rs b/crates/config/src/raw.rs
+index c03a808..6aa038f 100644
+--- a/crates/config/src/raw.rs
++++ b/crates/config/src/raw.rs
+@@ -212,12 +212,7 @@ fn unsupported(section: &str, key: &str) -> Notice {
+         "" => key.to_string(),
+         _ => format!("{section}.{key}"),
+     };
+-    let text = match (section, key) {
+-        ("", "global-client-fingerprint") => {
+-            "key was removed and is ignored; set client-fingerprint on each node instead"
+-        }
+-        _ => IGNORED,
+-    };
++    let text = IGNORED;
+     Notice::ignored_key(Kind::Info("unsupported_key"), path, text)
+ }
+ 
+@@ -664,13 +659,12 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_removed_global_fingerprint_points_at_the_nodes() {
++    fn the_global_fingerprint_is_kept_for_the_nodes() {
+         let raw = parse_raw_str("global-client-fingerprint: chrome\n").unwrap();
+-        let warning = &raw.report.read(crate::Platform::TARGET)[0];
+-        assert_eq!(warning.code(), "unsupported_key");
++        assert!(raw.report.read(crate::Platform::TARGET).is_empty());
+         assert_eq!(
+-            warning.message(),
+-            "key was removed and is ignored; set client-fingerprint on each node instead"
++            raw.general()["global-client-fingerprint"],
++            serde_json::json!("chrome")
+         );
+     }
+ 
+diff --git a/crates/config/tests/gost_plugin.rs b/crates/config/tests/gost_plugin.rs
+index f85bcf5..7829524 100644
+--- a/crates/config/tests/gost_plugin.rs
++++ b/crates/config/tests/gost_plugin.rs
+@@ -50,7 +50,10 @@ fn gost_plugin_defaults_and_tls_options_are_preserved() {
+         ProxyParse::Quarantined { .. }
+     ));
+     value["plugin-opts"]["mode"] = json!("tcp");
+-    assert!(parse_proxy(value.as_object().unwrap(), &Capabilities::full()).is_err());
++    assert!(matches!(
++        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap(),
++        ProxyParse::Quarantined { .. }
++    ));
+ }
+ 
+ #[test]
+diff --git a/crates/config/tests/gost_relay.rs b/crates/config/tests/gost_relay.rs
+index ce30bed..2ef1f9a 100644
+--- a/crates/config/tests/gost_relay.rs
++++ b/crates/config/tests/gost_relay.rs
+@@ -28,5 +28,8 @@ fn gost_relay_options_parse_and_require_a_server() {
+     }
+     value["port"] = json!(443);
+     value["server"] = json!("");
+-    assert!(parse_proxy(value.as_object().unwrap(), &Capabilities::full()).is_err());
++    assert!(matches!(
++        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap(),
++        ProxyParse::Quarantined { .. }
++    ));
+ }
+diff --git a/crates/config/tests/group_options.rs b/crates/config/tests/group_options.rs
+index 3081cda..61190f8 100644
+--- a/crates/config/tests/group_options.rs
++++ b/crates/config/tests/group_options.rs
+@@ -92,7 +92,7 @@ fn invalid_group_health_options_are_rejected_with_the_key_and_line() {
+         ),
+         ("url", vec!["[]", "{}"]),
+         ("URL", vec!["[]", "{}"]),
+-        ("empty-fallback", vec!["[]", "{}", "missing", "GLOBAL"]),
++        ("empty-fallback", vec!["[]", "{}"]),
+     ] {
+         for value in values {
+             let text = format!(
+@@ -109,6 +109,24 @@ fn invalid_group_health_options_are_rejected_with_the_key_and_line() {
+     }
+ }
+ 
++#[test]
++fn a_missing_empty_fallback_falls_back_to_compatible() {
++    for value in ["missing", "GLOBAL"] {
++        let text = format!(
++            "proxy-groups:\n  - {{name: g, type: url-test, proxies: [DIRECT], empty-fallback: {value}}}\n"
++        );
++        let profile = load_str(&text, &LoadOptions::default()).unwrap();
++        assert_eq!(profile.groups[0].empty_fallback, "COMPATIBLE");
++        assert!(
++            profile
++                .warnings()
++                .iter()
++                .any(|w| w.message().contains("empty fallback")),
++            "{value}"
++        );
++    }
++}
++
+ #[test]
+ fn resolved_group_defaults_keep_the_original_interval_and_builtin_origin() {
+     let options = LoadOptions::default();
+@@ -138,7 +156,14 @@ fn resolved_group_defaults_keep_the_original_interval_and_builtin_origin() {
+     )
+     .unwrap();
+     assert!(!profile.groups[0].builtin_global);
+-    assert!(load_str("proxy-groups: [{}]", &options).is_err());
++    let profile = load_str("proxy-groups: [{}]", &options).unwrap();
++    assert!(profile.groups.iter().all(|def| def.builtin_global));
++    assert!(
++        profile
++            .warnings()
++            .iter()
++            .any(|w| w.message().contains("without a name"))
++    );
+ }
+ 
+ #[test]
+diff --git a/crates/config/tests/parse_errors.rs b/crates/config/tests/parse_errors.rs
+index ede86f7..ab08b7b 100644
+--- a/crates/config/tests/parse_errors.rs
++++ b/crates/config/tests/parse_errors.rs
+@@ -1,4 +1,4 @@
+-use concord_config::{Capabilities, parse_proxy};
++use concord_config::{Capabilities, ProxyParse, parse_proxy};
+ use serde_json::{Value, json};
+ 
+ const SECRET: &str = "hunter2-pw";
+@@ -52,9 +52,11 @@ fn a_rejected_value_is_named_by_its_field() {
+         node["name"] = json!("n");
+         node["server"] = json!("a.test");
+         node["port"] = json!(443);
+-        let error = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
+-            .expect_err(field)
+-            .to_string();
++        let error = match parse_proxy(node.as_object().unwrap(), &Capabilities::full()) {
++            Err(error) => error.to_string(),
++            Ok(ProxyParse::Quarantined { reason, .. }) => reason,
++            Ok(_) => panic!("{field}: node was accepted"),
++        };
+         assert!(error.contains(field), "{field}: {error}");
+     }
+ }
+diff --git a/crates/config/tests/report_causes.rs b/crates/config/tests/report_causes.rs
+index 066d183..455d2c3 100644
+--- a/crates/config/tests/report_causes.rs
++++ b/crates/config/tests/report_causes.rs
+@@ -432,13 +432,13 @@ fn a_key_mihomo_ignores_too_is_info_everywhere() {
+         let path = format!("proxy-groups.g.{name}");
+         assert_warns_on(&text, "not_applied", &path, NOWHERE);
+     }
+-    for key in [
+-        "ws-path: /x",
+-        "ws-path: /x, ws-opts: {path: /y}",
+-        "ws-headers: {Host: h}",
+-        "ws-headers: {Host: h}, ws-opts: {headers: {Host: other}}",
++    // A legacy ws-path/ws-headers alone is honoured; only a value it loses to is noted.
++    for (network, key) in [
++        ("ws", "ws-path: /x, ws-opts: {path: /y}"),
++        ("ws", "ws-headers: {Host: h}, ws-opts: {headers: {Host: other}}"),
++        ("tcp", "ws-path: /x"),
+     ] {
+-        assert_warns_on(&ws_node("ws", key), "proxy_option", "proxies[0]", NOWHERE);
++        assert_warns_on(&ws_node(network, key), "proxy_option", "proxies[0]", NOWHERE);
+     }
+ }
+ 
+@@ -451,7 +451,7 @@ fn ws_node(network: &str, keys: &str) -> String {
+ #[test]
+ fn a_notice_about_a_node_names_the_key_and_the_node() {
+     let found = notice(
+-        &ws_node("ws", "ws-path: /x"),
++        &ws_node("ws", "ws-path: /x, ws-opts: {path: /y}"),
+         "proxy_option",
+         "proxies[0]",
+         Linux,
+@@ -516,26 +516,32 @@ fn a_notice_about_a_listener_option_names_the_listener() {
+ }
+ 
+ #[test]
+-fn a_removed_ws_key_names_its_replacement_without_quoting_values() {
+-    for network in ["ws", "httpupgrade", "tcp"] {
+-        for (keys, option) in [
+-            ("ws-path: /s3cr3t", "path"),
+-            ("ws-path: /s3cr3t, ws-opts: {path: /other}", "path"),
+-            ("ws-headers: {Host: s3cr3t}", "headers"),
++fn a_legacy_ws_key_is_noted_without_quoting_values_when_it_loses() {
++    for network in ["ws", "httpupgrade"] {
++        for (keys, message) in [
++            (
++                "ws-path: /s3cr3t, ws-opts: {path: /other}",
++                "w: ws-path is ignored: ws-opts.path takes precedence",
++            ),
+             (
+                 "ws-headers: {Host: s3cr3t}, ws-opts: {headers: {Host: s3cr3t}}",
+-                "headers",
++                "w: ws-headers is ignored: the headers already set take precedence",
+             ),
+         ] {
+             let found = notice(&ws_node(network, keys), "proxy_option", "proxies[0]", Linux);
+-            assert_eq!(
+-                found.message(),
+-                format!(
+-                    "w: ws-{option} is ignored: it was removed. WebSocket uses ws-opts.{option}"
+-                )
+-            );
++            assert_eq!(found.message(), message);
+         }
+     }
++    for (keys, option) in [
++        ("ws-path: /s3cr3t", "path"),
++        ("ws-headers: {Host: s3cr3t}", "headers"),
++    ] {
++        let found = notice(&ws_node("tcp", keys), "proxy_option", "proxies[0]", Linux);
++        assert_eq!(
++            found.message(),
++            format!("w: ws-{option} is ignored: it was removed. WebSocket uses ws-opts.{option}")
++        );
++    }
+ }
+ 
+ const LOW_PORTS: &str = "\
+diff --git a/crates/config/tests/report_levels.rs b/crates/config/tests/report_levels.rs
+index 581f720..c61ea9a 100644
+--- a/crates/config/tests/report_levels.rs
++++ b/crates/config/tests/report_levels.rs
+@@ -190,9 +190,9 @@ fn what_changes_no_behaviour_is_info() {
+ 
+ #[test]
+ fn a_node_or_group_key_mihomo_ignores_too_is_info() {
+-    let ws = "proxies:\n  - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-path: /x}\n";
++    let ws = "proxies:\n  - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-path: /x, ws-opts: {path: /y}}\n";
+     assert_reported(ws, Level::Info, "proxy_option", "proxies[0]");
+-    let headers = "proxy-providers:\n  p:\n    type: inline\n    payload:\n      - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-headers: {Host: h}}\n";
++    let headers = "proxy-providers:\n  p:\n    type: inline\n    payload:\n      - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-headers: {Host: h}, ws-opts: {headers: {Host: other}}}\n";
+     assert_reported(headers, Level::Info, "proxy_option", "proxy-providers.p[0]");
+     for key in ["routing-mark: 7", "interface-name: en0", "dialer-proxy: x"] {
+         let text =
+diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
+index 0f05a33..c7af63d 100644
+--- a/crates/config/tests/tiers.rs
++++ b/crates/config/tests/tiers.rs
+@@ -63,6 +63,10 @@ const SAMPLES: &[(&str, &str)] = &[
+     ),
+     ("external-ui", "external-ui: dashboard"),
+     ("external-ui-name", "external-ui-name: zashboard"),
++    (
++        "global-client-fingerprint",
++        "global-client-fingerprint: chrome",
++    ),
+     ("proxies", "proxies: [{name: a, type: direct}]"),
+     (
+         "proxy-groups",
+diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
+index 336ec4c..128be1a 100644
+--- a/crates/engine/src/apply.rs
++++ b/crates/engine/src/apply.rs
+@@ -718,6 +718,8 @@ async fn build_outbounds(
+     ctx.h2_windows = shared.host.resources.h2_windows;
+     ctx.tcp_buffers = shared.host.resources.tcp_buffers;
+     let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();
++    let mut factory_caps = capabilities();
++    factory_caps.global_client_fingerprint = profile.global_client_fingerprint.clone();
+     let deps = GroupDeps {
+         selections,
+         env: env_factory,
+@@ -729,7 +731,7 @@ async fn build_outbounds(
+         home: home.clone(),
+         trust: trust.clone(),
+         tasks: ctx.tasks.clone(),
+-        factory: Arc::new(ProxyFactory::new(ctx, capabilities())),
++        factory: Arc::new(ProxyFactory::new(ctx, factory_caps)),
+         extra_builtins,
+         etag_support: profile.general.etag_support,
+     };
+diff --git a/crates/group/src/outbounds/build.rs b/crates/group/src/outbounds/build.rs
+index 9665f6c..4cefbd8 100644
+--- a/crates/group/src/outbounds/build.rs
++++ b/crates/group/src/outbounds/build.rs
+@@ -335,10 +335,10 @@ impl Outbounds {
+             .filter(|item| item.provider.is_none())
+         {
+             let name: Arc<str> = Arc::from(item.name.as_str());
+-            table.insert(
+-                name,
+-                Entry::Ghost(ghost(&item.name, &item.kind, &item.reason)),
+-            );
++            // A duplicate quarantined under a live name must not shadow the first.
++            table
++                .entry(name)
++                .or_insert_with(|| Entry::Ghost(ghost(&item.name, &item.kind, &item.reason)));
+         }
+ 
+         let mut providers = Vec::with_capacity(profile.proxy_providers.len());
 diff --git a/crates/mitm/Cargo.toml b/crates/mitm/Cargo.toml
 index babb0fd..a5eea8c 100644
 --- a/crates/mitm/Cargo.toml
@@ -100,6 +2147,30 @@ index 08ed990..d2822eb 100644
  
  pub(crate) fn install() -> io::Result<PathBuf> {
      let dir = program_files()?.join("Concord");
+diff --git a/docs/compatibility.md b/docs/compatibility.md
+index 098bca8..a8665e9 100644
+--- a/docs/compatibility.md
++++ b/docs/compatibility.md
+@@ -352,7 +352,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
+ - `uselightgbm`, `collectdata`, `sample-rate` and `prefer-asn` on a `smart` group, the top-level `lgbm-auto-update`,
+   `lgbm-update-interval` and `lgbm-url`, and `profile.smart-collector-size`: ignored, noted at `info` when one asks
+   for something, because Concord trains no model, collects no data and does not key nodes by ASN.
+-- The `relay` group type, which mihomo also removed; use `dialer-proxy`.
++- The `relay` group type, which mihomo also removed; use `dialer-proxy`. A relay (or otherwise unknown) group is
++  kept by name as a refused group rather than refusing the profile, as is a group whose filter does not compile.
+ - Shadowsocks ciphers that only `sing-shadowsocks2` has: `aes-192-gcm`, `aes-192-ccm`, `chacha8-ietf-poly1305`,
+   `xchacha8-ietf-poly1305`, `rabbit128-poly1305`, `aegis-128l`, `aegis-256`, `aez-384`, `deoxys-ii-256-128`,
+   `lea-{128,192,256}-gcm`, `ascon128`, `ascon128a` and `2022-blake3-aes-{128,256}-ccm`; the node is set aside with a
+@@ -374,9 +375,6 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
+   with a domain suffix (such as vendor extensions or certificate types) stay in the list for handshake negotiation, and
+   the list is rejected only when nothing remains after filtering (a list of only RSA names still reports RSA as
+   unsupported).
+-- `global-client-fingerprint`, which mihomo also removed, and a node's `ws-path` and `ws-headers`, which it removed in
+-  favour of `ws-opts`, so both read only `ws-opts`. The report notes them at `info` and points to
+-  `ws-opts.path` or `ws-opts.headers` without quoting the values.
+ 
+ ## Partial Support
+ 
 diff --git a/rust-toolchain.toml b/rust-toolchain.toml
 index 7e773e2..600fcbc 100644
 --- a/rust-toolchain.toml
@@ -112,61 +2183,23 @@ index 7e773e2..600fcbc 100644
    "aarch64-unknown-linux-gnu",
    "x86_64-unknown-linux-gnu",
  ]
-diff --git a/crates/config/src/proxy/parse.rs b/crates/config/src/proxy/parse.rs
-index 1285e31..3fcce2b 100644
---- a/crates/config/src/proxy/parse.rs
-+++ b/crates/config/src/proxy/parse.rs
-@@ -972,10 +972,7 @@ mod tests {
-             (
-                 json!({"name": "w", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto",
-                        "network": "ws", "ws-path": "/p", "ws-headers": {"Host": "h"}}),
--                vec![
--                    "ws-path is ignored: it was removed. WebSocket uses ws-opts.path",
--                    "ws-headers is ignored: it was removed. WebSocket uses ws-opts.headers",
--                ],
-+                vec![],
-             ),
-             (
-                 json!({"name": "s", "type": "snell", "server": "x", "port": 1, "psk": "k", "version": 4,
-diff --git a/crates/config/src/proxy/parse/transport.rs b/crates/config/src/proxy/parse/transport.rs
-index 0f18e08..413de6d 100644
---- a/crates/config/src/proxy/parse/transport.rs
-+++ b/crates/config/src/proxy/parse/transport.rs
-@@ -50,6 +50,18 @@ fn ws_opts(f: &mut Fields<'_>, upgrade: bool) -> R<WsOpts> {
-         out.v2ray_http_upgrade = o.boolean("v2ray-http-upgrade")?;
-         out.v2ray_http_upgrade_fast_open = o.boolean("v2ray-http-upgrade-fast-open")?;
-     }
-+    // Legacy Clash/CFW subscriptions carry ws-path/ws-headers at the top
-+    // level; honour them as fallbacks so those nodes keep working.
-+    if out.path.is_empty() {
-+        out.path = f.string("ws-path")?;
-+    } else {
-+        f.has("ws-path");
-+    }
-+    if out.headers.is_empty() {
-+        out.headers = headers(f, "ws-headers")?;
-+    } else {
-+        f.has("ws-headers");
-+    }
-     out.v2ray_http_upgrade |= upgrade;
-     Ok(out)
- }
-@@ -153,11 +165,13 @@ pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities)
-         f.has(key);
-     }
-     let transport = network_transport(f, network, caps)?;
--    f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
--    f.ignore(
--        "ws-headers",
--        "it was removed. WebSocket uses ws-opts.headers",
--    );
-+    if !matches!(network.to_ascii_lowercase().as_str(), "ws" | "httpupgrade") {
-+        f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
-+        f.ignore(
-+            "ws-headers",
-+            "it was removed. WebSocket uses ws-opts.headers",
-+        );
-+    }
-     Ok(transport)
- }
- 
+diff --git a/schema/config-schema.json b/schema/config-schema.json
+index 0e3011e..8766fd6 100644
+--- a/schema/config-schema.json
++++ b/schema/config-schema.json
+@@ -49,6 +49,7 @@
+       "external-controller-cors",
+       "external-ui",
+       "external-ui-name",
++      "global-client-fingerprint",
+       "bind-address",
+       "lan-allowed-ips",
+       "lan-disallowed-ips",
+@@ -73,7 +74,6 @@
+       "external-controller-routing-mark",
+       "external-ui-url",
+       "external-doh-server",
+-      "global-client-fingerprint",
+       "lgbm-auto-update",
+       "lgbm-update-interval",
+       "lgbm-url"

@@ -50,9 +50,21 @@ function button(parent, label, fn, cls = '') {
   listen(item, 'click', fn);
   return item;
 }
-function notice(message) {
-  text('message', message || '');
+const notices = [];
+function renderNotice() {
+  const message = notices[0] || '';
+  text('message', notices.length > 1
+    ? `${message}\n（还有 ${notices.length - 1} 条，关闭后继续显示）` : message);
   el('notice').classList.toggle('hidden', !message);
+}
+function notice(message) {
+  if (!message) { notices.length = 0; renderNotice(); return; }
+  if (notices[notices.length - 1] !== message && notices.length < 50) notices.push(message);
+  renderNotice();
+}
+function dismissNotice() {
+  notices.shift();
+  renderNotice();
 }
 function call(method, args = {}) {
   let raw;
@@ -204,9 +216,7 @@ function loadGroups() {
     if (page === 'proxies' && groups.length) {
       request('histories', {}, (history, why) => {
         if (why) { notice(`读取延迟历史失败：${why}`); return; }
-        for (const name of Object.keys(history)) {
-          if (!delays.has(name)) delays.set(name, history[name]);
-        }
+        for (const name of Object.keys(history)) delays.set(name, history[name]);
         renderGroups();
       });
     }
@@ -231,20 +241,24 @@ function probe(group, name) {
   for (const key of names) testing.add(key);
   notice('');
   renderGroups();
-  request(whole ? 'groupDelay' : 'delay', {name: whole ? group.name : name}, (data, error) => {
+  const args = {name: whole ? group.name : name};
+  if (group.testUrl) args.testUrl = group.testUrl;
+  if (group.expectedStatus) args.expectedStatus = group.expectedStatus;
+  if (whole) args.count = names.length;
+  request(whole ? 'groupDelay' : 'delay', args, (data, error) => {
     if (whole) testingGroups.delete(group.name);
     for (const key of names) testing.delete(key);
     if (error) {
-      const timeout = /\bHTTP (\d{3})\b/.exec(error)?.[1] === '504';
-      if (timeout) {
-        for (const key of names) delays.set(key, null);
-      }
+      const code = /\bHTTP (\d{3})\b/.exec(error)?.[1];
+      if (code === '504') for (const key of names) delays.set(key, null);
+      if (code === '503') for (const key of names) delays.delete(key);
       // Always show why a probe failed, single-node 504 included.
       notice(`${whole ? `整组测速「${group.name}」` : `测速节点「${name}」`}失败：${error}`);
     } else if (whole) {
       for (const [key, result] of groupDelays(names, data)) delays.set(key, result);
     } else delays.set(name, measuredDelay(data));
     renderGroups();
+    if (whole && !error) loadGroups();
   });
 }
 function renderMembers(card, group) {
@@ -270,18 +284,23 @@ function renderMembers(card, group) {
     renderGroups();
   }, 'item');
 }
+function visibleGroups() {
+  return groups.filter(group => !group.hidden
+    || (group.name === 'GLOBAL' && state.mode === 'global'));
+}
 function renderGroups() {
   if (page !== 'proxies' && page !== 'dashboard') return;
   const dashboard = page === 'dashboard';
   const list = el(dashboard ? 'summary' : 'groups');
   list.textContent = '';
-  text('groupCount', groupsBusy ? '正在读取代理组…' : groupError ? '代理组读取失败' : `${groups.length} 个代理组`);
+  const visible = visibleGroups();
+  text('groupCount', groupsBusy ? '正在读取代理组…' : groupError ? '代理组读取失败' : `${visible.length} 个代理组`);
   el('reloadGroups').disabled = !state.pid || groupsBusy || !!selecting;
-  if (!state.pid || !groups.length) {
+  if (!state.pid || !visible.length) {
     add(list, 'div', 'empty', !state.pid ? offline() : groupsBusy ? '加载中…' : groupError || '此配置没有可见代理组');
     return;
   }
-  for (const group of dashboard ? groups.slice(0, 4) : groups) {
+  for (const group of dashboard ? visible.slice(0, 4) : visible) {
     if (dashboard) {
       const row = add(list, 'div', 'row item');
       add(row, 'div', 'grow name', group.name);
@@ -297,7 +316,7 @@ function renderGroups() {
     }, 'groupHead');
     add(head, 'strong', 'name', `${open ? '−' : '+'}  ${group.name}`);
     const now = selecting === group.name ? '正在确认…' : group.now || '—';
-    add(head, 'div', 'muted name', `${group.type}${group.selectable ? '' : ' · 自动'} · ${group.all.length} 个成员 · 当前：${now}`);
+    add(head, 'div', 'muted name', `${group.type}${group.selectable ? '' : ' · 自动'}${group.fixed ? ` · 已固定 ${group.fixed}` : ''} · ${group.all.length} 个成员 · 当前：${now}`);
     const busy = testingGroups.has(group.name);
     button(row, busy ? '测速中…' : '整组测速', () => probe(group)).disabled =
       busy || !group.all.length || group.all.some(name => testing.has(name));
@@ -389,6 +408,7 @@ function poll() {
   } else if (page === 'profiles' && ['profile', 'importing', 'checking', 'running'].some(k => previous[k] !== state[k])) {
     renderProfiles();
   }
+  if (previous.mode !== state.mode) renderGroups();
   for (const event of events) {
     const done = pending.get(event.id);
     pending.delete(event.id);
@@ -404,7 +424,7 @@ document.ready = function() {
   each('[data-mode]', item => listen(item, 'click', () => action('setMode', {mode: item.getAttribute('data-mode')})));
   const click = (id, fn) => listen(el(id), 'click', fn);
   click('core', () => action('toggleCore'));
-  click('dismiss', () => notice(''));
+  click('dismiss', dismissNotice);
   click('showProxies', () => navigate('proxies'));
   click('subscribe', () => action('importUrl', {url: el('url').value}));
   click('file', () => { action('importFile'); renderProfiles(); });

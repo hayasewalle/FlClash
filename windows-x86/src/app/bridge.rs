@@ -41,12 +41,16 @@ pub(super) struct Jobs {
     memory: Feed,
 }
 
+const MAX_PENDING: usize = 24;
+
 impl Jobs {
     fn start(&mut self, pid: u32, id: u32, query: Query) -> Reply {
         let label = query.label();
-        if self.pending.len() >= 6 || self.pending.iter().any(|(key, _, _)| *key == id) {
+        if self.pending.len() >= MAX_PENDING
+            || self.pending.iter().any(|(key, _, _)| *key == id)
+        {
             return Err(format!(
-                "{label}未发出：已有 {} 个请求正在处理，请稍后再试",
+                "{label}未发出：已有 {} 个请求正在处理（上限 {MAX_PENDING}），请稍后再试",
                 self.pending.len()
             ));
         }
@@ -196,12 +200,24 @@ fn dispatch(method: &str, args: Value) -> Reply {
         }
         _ => {
             let name = || field(&args, "name").map(str::to_string);
+            let optional = |key: &str| {
+                args[key].as_str()
+                    .filter(|text| !text.is_empty() && !text.contains('\0'))
+                    .map(str::to_string)
+            };
             let query = match method {
                 "groups" => Query::Groups,
                 "histories" => Query::Histories,
                 "select" => Query::Select(field(&args, "group")?.to_string(), name()?),
-                "delay" => Query::Delay(name()?),
-                "groupDelay" => Query::GroupDelay(name()?),
+                "delay" => Query::Delay(
+                    name()?, optional("testUrl"), optional("expectedStatus"),
+                ),
+                "groupDelay" => Query::GroupDelay(
+                    name()?,
+                    args["count"].as_u64().unwrap_or(1).clamp(1, 1000) as usize,
+                    optional("testUrl"),
+                    optional("expectedStatus"),
+                ),
                 "rules" => Query::Rules,
                 "version" => Query::Version,
                 _ => return Err(format!("不支持的操作：{method}")),

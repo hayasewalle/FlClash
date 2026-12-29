@@ -46,6 +46,8 @@ python fetch_sciter.py target/i686-pc-windows-msvc/release
 
 产物 `target/i686-pc-windows-msvc/release/FlClash32.exe`（PE32 i386，SSE2 基线）。完整打包（核心 + helper + 外壳 + PE 校验）见 `.github/workflows/windows-x86.yml`。
 
+CI 硬化（两个 x86 workflow 相同）：actions 全部按 commit SHA pin；构建 job 的 token 只有 `contents: read` 且 checkout 不持久化凭据，Win10 的 Release 由独立 job 以 `contents: write` 发布 artifact 里的 zip。helper 构建时注入 `CORE_NAME=concord.exe` 与本次核心的 `CORE_SHA256`（Win10 另按 tsnet 是否产出注入 `CORE_LIBRARY`），与 Win7 包一致。打包前对 `concord.exe` 跑 `-v`/`--help` 类冒烟、对 `helper.exe` 跑未知命令冒烟（证明加载器能解析导入、main 能跑；runner 是 x64 WoW64，不是 Win7 真机证明）。geo 数据除格式校验外还与 GitHub release asset digest 对照，`GeoSite.dat` 做完整 protobuf 解析；`concord_tsnet.dll` 若与 `concord.exe` 内嵌的 SHA-256 不符（缓存串包）直接打包失败。外壳尚无 checked-in `Cargo.lock`，故其 test/build 未加 `--locked`（生成方法见 `Cargo.toml` 顶部注释）；concord 与 helper 已 `--locked`。
+
 Win7 目标、验证范围与验收项见 [WIN7.md](WIN7.md)。两个 workflow 都从 [c-smile/sciter-js-sdk](https://github.com/c-smile/sciter-js-sdk/tree/e3f9580f25a2ca09eca8b7a725c0af7ec4e80f54) 固定提交 `e3f9580f25a2ca09eca8b7a725c0af7ec4e80f54` 下载 `bin/windows/x32/sciter.dll`（4.4.8.34.9361，API v9，SHA-256 `08ea16fb3f0889a42a7d6654e8bb1332f248c115a82195bfa5e27eed7ec26687`）及 SDK 许可文本。下载、哈希、PE32、子系统版本或 Win7 导入检查失败均中止打包。
 
 This Application uses Sciter Engine (http://sciter.com/), copyright Terra Informatica Software, Inc.

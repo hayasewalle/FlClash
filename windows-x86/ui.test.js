@@ -53,15 +53,16 @@ function connected() {
   return {ctx, group, delays, notices};
 }
 
-test('rejected and failed group requests leave prior measurements intact and allow retry', () => {
+test('rejected group requests keep measurements, HTTP 503 clears badges, retry works', () => {
   const {ctx, group, delays, notices} = connected();
   const busy = '已有请求正在处理，请稍后再试';
   const failed = '/group/choice/delay?timeout=5000：服务暂不可用（HTTP 503）：upstream HTTP 504';
   ctx.call = () => { throw new Error(busy); };
   ctx.probe(group);
+  assert.deepEqual([...delays.values()], [15, 23]);
   ctx.request = (_, args, done) => done(null, failed);
   ctx.probe(group);
-  assert.deepEqual([...delays.values()], [15, 23]);
+  assert.equal(delays.size, 0);
   assert.deepEqual(notices, [`整组测速「choice」失败：${busy}`, `整组测速「choice」失败：${failed}`]);
   assert.equal(vm.runInContext('testing.size + testingGroups.size', ctx), 0);
   ctx.request = (_, args, done) => done({B:80});
@@ -204,4 +205,128 @@ test('feed failures surface once with their reason and clear on recovery', () =>
   ctx.call = method => method === 'poll' ? polls.shift() : null;
   ctx.poll(); ctx.poll(); ctx.poll();
   assert.deepEqual(notices, ['实时数据读取失败：流量 /traffic：控制器拒绝连接（os error 10061）']);
+});
+
+test('a single HTTP 503 clears only that badge instead of marking a timeout', () => {
+  const {ctx, group, delays} = connected();
+  ctx.request = (_, args, done) => done(null, '/proxies/A/delay?timeout=5000：服务暂不可用（HTTP 503）');
+  ctx.probe(group, 'A');
+  assert.equal(delays.has('A'), false);
+  assert.equal(delays.get('B'), 23);
+});
+
+test('group probes send member count and group test settings, then refresh current node', () => {
+  const {ctx, delays} = connected();
+  const group = {
+    name:'auto', all:['A', 'B', 'C'], now:'A',
+    testUrl:'https://example.com/204', expectedStatus:'200-204',
+  };
+  const calls = [];
+  ctx.request = (method, args, done) => {
+    calls.push([method, args]);
+    if (method === 'groupDelay') done({A:10, B:20, C:30});
+    else if (method === 'groups') done([{...group, now:'B'}]);
+    else if (method === 'histories') done({});
+  };
+  ctx.probe(group);
+  assert.equal(calls[0][0], 'groupDelay');
+  assert.deepEqual({...calls[0][1]}, {
+    name:'auto', testUrl:'https://example.com/204', expectedStatus:'200-204', count:3,
+  });
+  assert.deepEqual(calls.map(([method]) => method), ['groupDelay', 'groups', 'histories']);
+  assert.equal(vm.runInContext('groups[0].now', ctx), 'B');
+  assert.equal(delays.get('C'), 30);
+  ctx.request = (method, args, done) => {
+    calls.push([method, args]);
+    done(42);
+  };
+  ctx.probe(group, 'A');
+  assert.equal(calls.at(-1)[0], 'delay');
+  assert.deepEqual({...calls.at(-1)[1]}, {
+    name:'A', testUrl:'https://example.com/204', expectedStatus:'200-204',
+  });
+});
+
+test('fresh delay history overwrites stale badges', () => {
+  const {ctx, group, delays} = connected();
+  ctx.request = (method, args, done) => {
+    if (method === 'groups') done([group]);
+    else if (method === 'histories') done({A:99, B:null});
+  };
+  ctx.loadGroups();
+  assert.deepEqual([...delays.values()], [99, null]);
+});
+
+test('notices queue instead of overwriting and long errors stay whole', () => {
+  const ctx = ui();
+  const elements = {
+    message:{textContent:''},
+    notice:{classList:{hidden:true, toggle(name, value) { this[name] = value; }}},
+  };
+  ctx.document.getElementById = id => elements[id];
+  const long = '长错误'.repeat(400);
+  ctx.notice(long);
+  ctx.notice('第二条');
+  ctx.notice('第二条');
+  assert.equal(elements.message.textContent, `${long}\n（还有 1 条，关闭后继续显示）`);
+  assert.equal(elements.notice.classList.hidden, false);
+  ctx.dismissNotice();
+  assert.equal(elements.message.textContent, '第二条');
+  ctx.dismissNotice();
+  assert.equal(elements.message.textContent, '');
+  assert.equal(elements.notice.classList.hidden, true);
+  const css = fs.readFileSync(path.join(__dirname, 'ui/ui.css'), 'utf8');
+  assert.match(css, /#notice \{[^}]*max-height:[^}]*overflow-y: auto/);
+  assert.match(css, /#message \{[^}]*white-space: pre-wrap/);
+});
+
+test('hidden GLOBAL is listed only in global mode, other hidden groups never are', () => {
+  const ctx = ui();
+  vm.runInContext(`groups = [
+    {name:'GLOBAL', hidden:true}, {name:'secret', hidden:true}, {name:'choice'},
+  ]; state = {mode:'rule'}`, ctx);
+  assert.deepEqual([...ctx.visibleGroups()].map(group => group.name), ['choice']);
+  vm.runInContext("state = {mode:'global'}", ctx);
+  assert.deepEqual([...ctx.visibleGroups()].map(group => group.name), ['GLOBAL', 'choice']);
+});
+
+const source = file => fs.readFileSync(path.join(__dirname, file), 'utf8');
+
+test('controller deadline scales, probes skip GET retry, secret is a bearer header', () => {
+  const http = source('src/controller_http.rs');
+  assert.match(http, /pub fn group_probe_timeout\(members: usize\)/);
+  assert.match(http, /250 \* members\.min\(668\)/);
+  assert.match(http, /Duration::from_secs\(180\)/);
+  assert.match(http, /retry && verb == "GET" && error\.retryable\(\)/);
+  assert.match(http, /pub fn set_controller_secret\(secret: Option<&str>\) -> bool/);
+  assert.match(http, /Authorization: Bearer \{text\}/);
+  const controller = source('src/app/controller.rs');
+  assert.equal(controller.match(/get_no_retry/g).length, 2);
+  assert.match(controller, /group_probe_timeout\(members\)/);
+  assert.match(controller, /&url=\{\}.*segment\(url\)/s);
+  assert.match(controller, /&expected=\{\}.*segment\(status\)/s);
+  const bridge = source('src/app/bridge.rs');
+  assert.match(bridge, /args\["count"\]\.as_u64\(\)\.unwrap_or\(1\)\.clamp\(1, 1000\)/);
+});
+
+test('protocol keeps fixed-selectable and GLOBAL groups with test settings', () => {
+  const protocol = source('src/protocol.rs');
+  assert.match(protocol, /\["selector", "urltest", "fallback"\]/);
+  assert.doesNotMatch(protocol, /eq_ignore_ascii_case\("fixed"\)/);
+  assert.match(protocol, /hidden && name != "GLOBAL"/);
+  assert.match(protocol, /"testUrl": group\["testUrl"\]/);
+  assert.match(protocol, /"expectedStatus": expected/);
+});
+
+test('mode readback, feed logging and pending cap do not misreport failures', () => {
+  const controller = source('src/app/controller.rs');
+  assert.match(controller, /\(Some\(mode\), Err\(why\)\) => \(Ok\(mode\), Some\(/);
+  assert.match(controller, /record_error\("模式切换", &warning\)/);
+  assert.match(controller, /fn feed_log_due/);
+  assert.match(controller, /Duration::from_secs\(60\)/);
+  assert.match(controller, /log_disconnect\(path, "连接已断开，正在重试"\)/);
+  assert.match(controller, /record_error\(&format!\("实时数据 \{path\}"\), why\)/);
+  const bridge = source('src/app/bridge.rs');
+  assert.match(bridge, /const MAX_PENDING: usize = 24;/);
+  assert.doesNotMatch(bridge, /pending\.len\(\) >= 6/);
 });

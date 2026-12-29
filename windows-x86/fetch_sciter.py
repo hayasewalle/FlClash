@@ -1,6 +1,7 @@
 """Fetch the Sciter.JS engine and SDK notice for both x86 packages."""
 
 import hashlib
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,15 @@ def fetch(output):
         digest = hashlib.sha256(data).hexdigest()
         if digest != expected:
             raise SystemExit(f'{name}: SHA-256 {digest} != {expected}')
-        (output / name).write_bytes(data)
+        if name.endswith('.dll'):
+            pe, = struct.unpack_from('<I', data, 0x3c) if len(data) >= 64 else (0,)
+            machine, = struct.unpack_from('<H', data, pe + 4) if pe else (0,)
+            magic, = struct.unpack_from('<H', data, pe + 24) if pe else (0,)
+            if data[:2] != b'MZ' or data[pe:pe + 4] != b'PE\0\0' or (machine, magic) != (0x14c, 0x10b):
+                raise SystemExit(f'{name}: not a PE32 i386 DLL')
+        staging = output / f'{name}.tmp'
+        staging.write_bytes(data)
+        staging.replace(output / name)
         print(f'{name}: {len(data)} bytes, SHA-256 {digest}')
 
 

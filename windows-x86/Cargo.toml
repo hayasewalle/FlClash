@@ -1,3 +1,12 @@
+# No Cargo.lock is checked in yet, so the x86 workflows cannot pass
+# --locked for this crate (concord and services/helper already do).
+# Generate and commit one from a machine with cargo, then add --locked
+# to the shell test/build steps in both windows-x86 workflows:
+#   cargo generate-lockfile --manifest-path windows-x86/Cargo.toml
+#   git add windows-x86/Cargo.lock
+# Until then serde_json/windows-sys resolve to the newest semver match
+# on every CI run; do not hand-write a lockfile (checksums must come
+# from the registry index).
 [package]
 name = "flclash32"
 version = "0.9.7"

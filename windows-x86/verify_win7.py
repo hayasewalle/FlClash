@@ -9,22 +9,46 @@ from pathlib import Path
 
 BANNED_DLL = re.compile(
     r'(?:bcryptprimitives|combase|concord_tsnet|ucrtbased?|msvcrtd?|'
+    r'shcore|sechost|onecore[a-z0-9_]*|msvcp_win|pathcch|twinapi[a-z0-9_]*|'
     r'(?:vcruntime|msvcp|msvcr|concrt|vcomp|vccorlib)\d+[a-z0-9_]*|'
-    r'api-ms-win-crt-.+|api-ms-win-core-winrt-.+|'
-    r'api-ms-win-core-(?:libraryloader|synch)-(?!l1-1-0\.)l\d+-\d+-\d+)\.dll', re.I)
+    # ext-ms-win-* API sets exist only on Windows 8+.
+    r'ext-ms-win-.+|'
+    r'api-ms-win-crt-.+|api-ms-win-core-winrt-.+|api-ms-win-winrt-.+|'
+    # Stock Windows 7 SP1 API sets end in -l1-1-0. Anything else
+    # (file-l1-2-0, processthreads-l1-1-1, synch-l1-2-0, libraryloader-l1-2-0,
+    # localization-l1-2-0, ...) is Windows 8+ and fails the load there.
+    r'api-ms-win-(?!.*-l1-1-0\.dll$).+)\.dll', re.I)
 BANNED_SYMBOLS = {
     'ProcessPrng', 'WaitOnAddress', 'WakeByAddressSingle', 'WakeByAddressAll',
+    'RtlWaitOnAddress', 'RtlWakeByAddressSingle', 'RtlWakeByAddressAll',
     'GetSystemTimePreciseAsFileTime', 'SetThreadDescription', 'GetThreadDescription',
     'CreateFile2', 'GetOverlappedResultEx', 'VirtualAlloc2', 'MapViewOfFile3',
     'PrefetchVirtualMemory', 'GetCurrentPackageId', 'GetPackageFamilyName',
+    'GetPackageId', 'GetPackagePath', 'GetCurrentPackageFullName',
+    'FindPackagesByPackageFamily', 'AppPolicyGetProcessTerminationMethod',
     'IsWow64Process2', 'SetProcessMitigationPolicy', 'GetCurrentThreadStackLimits',
     'AddDllDirectory', 'RemoveDllDirectory', 'SetDefaultDllDirectories',
+    'GetFileInformationByHandleEx', 'SetFileInformationByHandle', 'OpenFileById',
+    'CopyFile2', 'DnsQueryEx', 'DnsCancelQuery', 'DiscardVirtualMemory',
+    'OfferVirtualMemory', 'ReclaimVirtualMemory', 'SetThreadInformation',
+    'GetThreadInformation', 'GetMemoryErrorHandlingCapabilities',
+    'SetProcessDpiAwareness', 'GetProcessDpiAwareness', 'GetDpiForWindow',
+    'GetSystemMetricsForDpi', 'AdjustWindowRectExForDpi',
+    'EnableNonClientDpiScaling', 'GetThreadDpiAwarenessContext',
+    'SetThreadDpiAwarenessContext', 'SetProcessDpiAwarenessContext',
+    'RoInitialize', 'RoUninitialize', 'WindowsCreateString',
+    'CoCreateInstanceFromApp', 'GetCurrentApplicationUserModelId',
     # ntdll wait completion packets (Windows 8+): statically imported by vendored mio, they
     # stopped concord.exe loading on Win7 (STATUS_ENTRYPOINT_NOT_FOUND) while this gate passed.
     # Symbol-level checks must cover ntdll too, not only DLL names and kernel32.
     'NtCreateWaitCompletionPacket', 'NtAssociateWaitCompletionPacket',
     'NtCancelWaitCompletionPacket',
 }
+# Whole families that only exist on Windows 8+ (WinHttp WebSocket is Win8,
+# PathCch* is Win8, the wake-by-address family is Win8).
+BANNED_SYMBOL_PREFIXES = (
+    'WinHttpWebSocket', 'WakeByAddress', 'RtlWakeByAddress', 'PathCch',
+)
 
 
 def check_pe(path, subsystem):
@@ -49,10 +73,7 @@ def check_pe(path, subsystem):
         raise SystemExit(f'{path}: expected subsystem {subsystem}, got {kind}')
 
 
-def check_imports(path, dumpbin):
-    output = subprocess.check_output([dumpbin, '/nologo', '/imports', path],
-                                     encoding='ascii', errors='replace')
-    print(output)
+def check_import_output(path, output):
     dll = None
     named = 0
     for line in output.splitlines():
@@ -61,12 +82,23 @@ def check_imports(path, dumpbin):
             dll = field
             if BANNED_DLL.fullmatch(dll):
                 raise SystemExit(f'{path}: forbidden DLL import {dll}')
+        elif dll and (ordinal := re.fullmatch(r'Ordinal\s+(\d+)', field, re.I)):
+            # An ordinal import names no symbol, so it cannot be checked
+            # against the denylist; refuse it instead of skipping it.
+            raise SystemExit(f'{path}: ordinal import {dll}!#{ordinal[1]} cannot be verified')
         elif dll and (entry := re.fullmatch(r'(?:[0-9a-fA-F]+\s+)+([\w@$?]+)', field)):
             named += 1
-            if entry[1] in BANNED_SYMBOLS:
+            if entry[1] in BANNED_SYMBOLS or entry[1].startswith(BANNED_SYMBOL_PREFIXES):
                 raise SystemExit(f'{path}: forbidden import {dll}!{entry[1]}')
     if not named:
         raise SystemExit(f'{path}: no named imports recognized in dumpbin output')
+
+
+def check_imports(path, dumpbin):
+    output = subprocess.check_output([dumpbin, '/nologo', '/imports', path],
+                                     encoding='ascii', errors='replace')
+    print(output)
+    check_import_output(path, output)
 
 
 def audit(root, sciter_only):

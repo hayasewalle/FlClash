@@ -130,7 +130,7 @@ unsafe extern "system" fn event(tag: *mut c_void, _: *mut c_void, group: u32, pa
 unsafe extern "system" fn delegate(
     window: HWND, message: u32, wp: WPARAM, lp: LPARAM, _: *mut c_void, handled: *mut i32,
 ) -> LRESULT {
-    if READY.get() && matches!(message, WM_CLOSE | WM_ENDSESSION) {
+    if READY.get() && matches!(message, WM_CLOSE | WM_QUERYENDSESSION | WM_ENDSESSION) {
         *handled = 1;
         return window_proc(window, message, wp, lp);
     }

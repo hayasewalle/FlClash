@@ -51,7 +51,9 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
   forwards `bindgen` to `aws-lc-sys?/bindgen`, but uses the non-FIPS sys
   crate without default features here. Version 0.47.0 provides universal
   bindings. Forcing regeneration adds a missing lockfile edge. Keep `--locked`
-  for Concord and helper; the shell has no checked-in lockfile. BoringSSL
+  for Concord and helper; the shell has no checked-in lockfile yet, so its
+  test/build steps cannot take `--locked` (generation steps are in the header
+  comment of `windows-x86/Cargo.toml`). BoringSSL
   and x86 QuickJS still need host libclang, x86 MSVC/SDK headers and the
   correct Clang ABI target. NASM is required for x86 assembly.
 - `getrandom` 0.3.4 and 0.4.3 select `windows_legacy` (`RtlGenRandom`) for
@@ -72,7 +74,14 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
   EXEs and the pinned Sciter DLL as package binaries, without depending on Cargo JSON messages. The Win7
   patch also refuses runtime tsnet loading, including a leftover DLL.
 - The helper embeds the name and SHA-256 of this `concord.exe`, with no
-  companion library. `helper.exe` is a build artifact, not an installed
+  companion library; the Win10 workflow now injects the same
+  `CORE_NAME`/`CORE_SHA256` (and `CORE_LIBRARY` when tsnet was built).
+  Both workflows smoke the packaged `concord.exe` (`-v`/`--help`) and
+  `helper.exe` (unknown-command error) on the x64 runner before zipping;
+  that proves imports resolve under WoW64, not on Win7. Actions are
+  pinned by commit SHA, the build token is `contents: read` with
+  `persist-credentials: false`, and only the Win10 release job holds
+  `contents: write`. `helper.exe` is a build artifact, not an installed
   service; the upstream installer expects `FlClashHelperService.exe`.
 - Link only the final EXEs with `/SUBSYSTEM:WINDOWS,6.01` (shell, matching
   `windows_subsystem`) or `/SUBSYSTEM:CONSOLE,6.01` (core/helper). Check
@@ -82,11 +91,17 @@ to Windows 10. Changing a PE version alone does not change the APIs used.
   runs the same Win7 gate on Sciter alone in addition to its own PE32 check.
 - `dumpbin /imports` checks named imports, including delay imports, against
   a denylist, not a full Win7 export database. It rejects dynamic CRTs,
-  `bcryptprimitives.dll`, `combase.dll`, selected newer API sets and APIs
-  such as `WaitOnAddress`. The [Win7 API set schema](https://www.geoffchappell.com/studies/windows/win32/apisetschema/history/sets61.htm)
+  `bcryptprimitives.dll`, `combase.dll`, `shcore.dll`, `sechost.dll`,
+  `onecore*.dll`, `msvcp_win.dll`, every `ext-ms-win-*` set, and every
+  `api-ms-win-*` set not ending in `-l1-1-0` (so `file-l1-2-0`,
+  `processthreads-l1-1-1`, `synch-l1-2-0` all fail), plus APIs such as
+  `WaitOnAddress`, `RtlWaitOnAddress`, `GetFileInformationByHandleEx`,
+  `DnsQueryEx` and the `WinHttpWebSocket*` family. Ordinal imports name no
+  symbol to check, so the gate rejects them instead of skipping them. The
+  [Win7 API set schema](https://www.geoffchappell.com/studies/windows/win32/apisetschema/history/sets61.htm)
   has `libraryloader-l1-1-0` with `LoadLibraryExA/W`, not `l1-2-*`. Some
   [search flags](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)
-  require KB2533623. Ordinals, dynamic lookups, API arguments and instruction
+  require KB2533623. Dynamic lookups, API arguments and instruction
   paths still need runtime checks.
 - Vendored mio statically imported the ntdll wait-completion-packet calls
   (`NtCreateWaitCompletionPacket` and friends, Windows 8+); the denylist
