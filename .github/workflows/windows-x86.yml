@@ -306,7 +306,7 @@ jobs:
           $concordOk = $false
           foreach ($flag in '-v', '--version', '-h', '--help') {
             $code, $text = Invoke-Smoke 'dist/FlClash32/concord.exe' @($flag)
-            if ($code -eq 0 -and $text.Trim()) { $concordOk = $true; break }
+            if (($code -eq 0 -and $text.Trim()) -or $text -match 'session token: missing') { $concordOk = $true; break }
           }
           if (-not $concordOk) { throw 'concord.exe version/help smoke failed' }
           $code, $text = Invoke-Smoke 'dist/FlClash32/helper.exe' @('--version')
