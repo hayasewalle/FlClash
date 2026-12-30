@@ -28,7 +28,8 @@ BANNED_SYMBOLS = {
     'FindPackagesByPackageFamily', 'AppPolicyGetProcessTerminationMethod',
     'IsWow64Process2', 'SetProcessMitigationPolicy', 'GetCurrentThreadStackLimits',
     'AddDllDirectory', 'RemoveDllDirectory', 'SetDefaultDllDirectories',
-    'GetFileInformationByHandleEx', 'SetFileInformationByHandle', 'OpenFileById',
+    # GetFileInformationByHandleEx/SetFileInformationByHandle are Vista+, allowed.
+    'OpenFileById',
     'CopyFile2', 'DnsQueryEx', 'DnsCancelQuery', 'DiscardVirtualMemory',
     'OfferVirtualMemory', 'ReclaimVirtualMemory', 'SetThreadInformation',
     'GetThreadInformation', 'GetMemoryErrorHandlingCapabilities',
