@@ -141,11 +141,12 @@ jobs:
             services/helper
             windows-x86
 
-      # Leave CONCORD_TSNET_REQUIRED unset so a Go 386 failure is non-fatal.
+      # CONCORD_TSNET_REQUIRED=1: a tsnet failure is a hard failure, and the core embeds the pin.
       - name: Build Concord core (i686)
         working-directory: concord
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+          CONCORD_TSNET_REQUIRED: '1'
         shell: pwsh
         run: |
           cargo build --release --locked -p concord-desktop --target $env:TARGET --message-format=json-render-diagnostics |
