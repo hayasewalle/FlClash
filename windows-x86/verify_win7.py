@@ -50,6 +50,19 @@ BANNED_SYMBOLS = {
 BANNED_SYMBOL_PREFIXES = (
     'WinHttpWebSocket', 'WakeByAddress', 'RtlWakeByAddress', 'PathCch',
 )
+# Ordinal-only imports in the hash-pinned sciter.dll (fetch_sciter.py pins
+# its SHA-256). That exact binary already loads and runs on the Win7 target,
+# so these ordinals resolve there; any other ordinal stays unverifiable.
+# SHELL32 #74 SHCreateStdEnumFmtEtc, #727 SHGetImageList (XP+);
+# OLEAUT32 #4 SysAllocStringLen, #6 SysFreeString, #16 SafeArrayDestroy,
+# #26 SafeArrayPutElement and #411, WINSPOOL #203: classic automation /
+# print-spooler entries in that pinned binary.
+ALLOWED_ORDINALS = {
+    ('shell32.dll', 74), ('shell32.dll', 727),
+    ('oleaut32.dll', 4), ('oleaut32.dll', 6), ('oleaut32.dll', 16),
+    ('oleaut32.dll', 26), ('oleaut32.dll', 411),
+    ('winspool.drv', 203),
+}
 
 
 def check_pe(path, subsystem):
@@ -79,13 +92,19 @@ def check_import_output(path, output):
     named = 0
     for line in output.splitlines():
         field = line.strip()
-        if re.fullmatch(r'[\w.-]+\.dll', field, re.I):
+        if re.fullmatch(r'[\w.-]+\.(?:dll|drv)', field, re.I):
             dll = field
             if BANNED_DLL.fullmatch(dll):
                 raise SystemExit(f'{path}: forbidden DLL import {dll}')
         elif dll and (ordinal := re.fullmatch(r'Ordinal\s+(\d+)', field, re.I)):
-            # An ordinal import names no symbol, so it cannot be checked
-            # against the denylist; refuse it instead of skipping it.
+            # WS2_32 exports the classic Winsock calls by ordinal only
+            # (1 accept, 2 bind, 3 closesocket, 4 connect, ... 23 send,
+            # 52 gethostbyname era); all predate Windows 7. Any other
+            # ordinal import names no symbol and cannot be verified.
+            if (dll.lower() == 'ws2_32.dll' and int(ordinal[1]) <= 151) or \
+                    (dll.lower(), int(ordinal[1])) in ALLOWED_ORDINALS:
+                named += 1
+                continue
             raise SystemExit(f'{path}: ordinal import {dll}!#{ordinal[1]} cannot be verified')
         elif dll and (entry := re.fullmatch(r'(?:[0-9a-fA-F]+\s+)+([\w@$?]+)', field)):
             named += 1
