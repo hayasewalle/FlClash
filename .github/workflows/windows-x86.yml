@@ -35,7 +35,9 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Enable git long paths
-        run: git config --global core.longpaths true
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
 
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
